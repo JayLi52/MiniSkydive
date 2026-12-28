@@ -79,7 +79,13 @@ class SkyDiveRuntime:
             )
         self._owns_llm = llm is None
         self._owns_asr = asr is None
-        self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
+        if llm is not None:
+            self.llm: DualModeLLM = llm
+        elif self.cfg.llm.transport == "ws":
+            from ..llm.ws_client import WsDualModeLLM
+            self.llm = WsDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
+        else:
+            self.llm = UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
         self.asr: FastASR = asr or make_asr(self.cfg.asr)
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()
@@ -630,6 +636,10 @@ class SkyDiveRuntime:
             self._prefill_task = None
         if self._active_task is not None and not self._active_task.done():
             await self.stop_current(reason="superseded_by_new_input")
+        elif self.cfg.agent.fresh_context_per_task:
+            # 新任务（上一任务已结束/空闲）：清空活跃上下文，避免历史 token 堆积。
+            # 系统提示与磁盘归档（recall_history）保留；改口（上一任务运行中）走上面分支不清。
+            self.memory.clear()
 
         self._cancel_event.clear()
         self._resume_event.set()

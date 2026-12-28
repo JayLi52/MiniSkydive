@@ -10,6 +10,10 @@ struct HistoryWindowView: View {
                 Text("Session Runs (\(vm.tasks.count))")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
+                Button("New Session") {
+                    vm.newSession()
+                }
+                .buttonStyle(MSSecondaryButtonStyle())
                 if vm.tasks.contains(where: { !$0.isActive }) {
                     Button("Clear Finished") {
                         vm.clearCompletedTasks()

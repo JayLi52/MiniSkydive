@@ -97,6 +97,16 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
     }
 
+    /// 手动新建会话：断开重连，brain 分配全新 session（清空历史上下文/KV），保留当前设置。
+    public func newSession() {
+        let live = wantLive, drive = driveMode, own = includeOwnWindows
+        disconnect()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self.connect(liveOn: live, driveMode: drive, includeOwnWindows: own)
+        }
+    }
+
     public func setLive(_ enabled: Bool) {
         wantLive = enabled
         micCapture.isMuted = !enabled

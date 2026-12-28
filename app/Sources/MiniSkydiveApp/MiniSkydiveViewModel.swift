@@ -698,6 +698,15 @@ final class MiniSkydiveViewModel: ObservableObject {
         tasks.removeAll { !$0.isActive }
     }
 
+    /// 手动新建会话：重连 brain 获得全新上下文（清历史 token），同时清空 UI 任务列表。
+    func newSession() {
+        session.newSession()
+        tasks.removeAll()
+        activeTask = nil
+        bubble = nil
+        draftText = ""
+    }
+
     func refreshPermissions() {
         hasScreenPermission = CGPreflightScreenCaptureAccess()
         hasAccessibilityPermission = AXIsProcessTrusted()

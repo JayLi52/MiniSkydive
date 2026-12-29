@@ -53,6 +53,7 @@ class WsDualModeLLM:
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
         self._queues: dict[str, asyncio.Queue] = {}
+        self._session_ops: dict[str, str] = {}
         self._active: dict[str, dict[str, Any]] = {}
         self._recent: dict[str, dict[str, Any]] = {}
         # P0-5: content-addressed image cache on this WS connection (sha256 -> server-side bytes)
@@ -503,12 +504,14 @@ class WsDualModeLLM:
         payload = json.dumps(frame, ensure_ascii=False)
         self.last_gen_bytes = len(payload.encode("utf-8"))
         loop = asyncio.get_running_loop()
+        self._session_ops[rid] = (pending.get("mode") if pending is not None else "none")
         self._active[rid] = {
             "ack": loop.create_future(),
             "done": loop.create_future(),
             "t_cancel": None,
             "ts": time.perf_counter(),
             "trace": ctx,
+            "session_op": (pending.get("mode") if pending is not None else "none"),
         }
         self._queues[rid] = q
         if pending is not None:
@@ -817,6 +820,7 @@ class WsDualModeLLM:
         perf.perf_event(
             "llm.request.start", request_id=rid, transport=self._transport_name, call="fast",
             messages=len(wire_messages), max_tokens=params.get("max_tokens"), stream=True,
+            session_op=self._session_ops.get(rid),
             **self._transfer_fields(),
         )
         finished = False
@@ -859,6 +863,7 @@ class WsDualModeLLM:
                         completion_tokens=usage.get("completion_tokens"),
                         vision_cache_hits=vision_info.get("cache_hits"),
                         vision_cache_misses=vision_info.get("cache_misses"),
+                        session_op=self._session_ops.get(rid),
                     )
                     info = self._active.get(rid) or {}
                     if cancelled and not info.get("self_cancel"):
@@ -887,6 +892,7 @@ class WsDualModeLLM:
                         "llm.request.end", request_id=rid, transport=self._transport_name, call="fast",
                         status="error", total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         error=str(m.get("text", ""))[:80],
+                        session_op=self._session_ops.get(rid),
                     )
                     raise RuntimeError(f"WS fast error: {m.get('text', '')}")
         except asyncio.CancelledError:
@@ -897,6 +903,7 @@ class WsDualModeLLM:
             raise
         finally:
             self._queues.pop(rid, None)
+            self._session_ops.pop(rid, None)
             info = self._active.get(rid)
             if not finished and info is not None and not info.get("self_cancel") and not info.get("done_seen"):
                 # consumer stopped early (break / aclose): best-effort in-band cancel
@@ -976,6 +983,7 @@ class WsDualModeLLM:
         perf.perf_event(
             "llm.request.start", request_id=rid, transport=self._transport_name, call="reflect",
             reflect_mode=reflect_mode, messages=len(wire_messages), max_tokens=params.get("max_tokens"), stream=True,
+            session_op=self._session_ops.get(rid),
             **self._transfer_fields(),
         )
         content: list[str] = []
@@ -1009,6 +1017,7 @@ class WsDualModeLLM:
                         completion_tokens=usage.get("completion_tokens"),
                         vision_cache_hits=vision_info.get("cache_hits"),
                         vision_cache_misses=vision_info.get("cache_misses"),
+                        session_op=self._session_ops.get(rid),
                     )
                     info = self._active.get(rid) or {}
                     if cancelled and not info.get("self_cancel"):
@@ -1038,6 +1047,7 @@ class WsDualModeLLM:
                         reflect_mode=reflect_mode,
                         status="error", total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         error=str(m.get("text", ""))[:80],
+                        session_op=self._session_ops.get(rid),
                     )
                     raise RuntimeError(f"WS reflect error: {m.get('text', '')}")
         except asyncio.CancelledError:
@@ -1048,8 +1058,10 @@ class WsDualModeLLM:
             raise
         finally:
             self._queues.pop(rid, None)
+            self._session_ops.pop(rid, None)
             info = self._active.get(rid)
             if not finished and info is not None and not info.get("self_cancel") and not info.get("done_seen"):
+
                 info["self_cancel"] = True
                 try:
                     await self._send_cancel(rid)

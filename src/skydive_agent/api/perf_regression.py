@@ -78,6 +78,12 @@ def compute_metrics(events: list[dict[str, Any]], *, window: int = 200, runtime_
     fast_ttft = [v for e in fast_ok if (v := _num(e.get("ttft_ms"))) is not None]
     fast_total = [v for e in fast_ok if (v := _num(e.get("total_ms"))) is not None]
     fast_kv = [e for e in fast if e.get("status") != "error" and (_num(e.get("prompt_tokens")) or 0) > 0]
+    # Cold session-start sync requests (new WS session/stateful sync) necessarily have zero cache reuse;
+    # the goal metric tracks steady-state prefix reuse, so exclude `session_op == "sync"` when possible.
+    fast_kv_warm = [e for e in fast_kv if e.get("session_op") != "sync"]
+    if not fast_kv_warm:
+        fast_kv_warm = fast_kv
+    sync_kv = sum(1 for e in fast_kv if e.get("session_op") == "sync")
 
     reflect_ends = [e for e in evs if e.get("kind") == "reflect.end"]
     r_light = [v for e in reflect_ends if (e.get("reflect_mode") or "lightweight") == "lightweight"
@@ -98,7 +104,8 @@ def compute_metrics(events: list[dict[str, Any]], *, window: int = 200, runtime_
     errors = sum(1 for e in llm_ends if e.get("status") == "error")
     fallback_count = sum(1 for e in evs if e.get("kind") == "llm.fallback")
     start_count = sum(1 for e in evs if e.get("kind") == "llm.request.start")
-    zero_reuse = sum(1 for e in fast_kv if (_num(e.get("cached_tokens")) or 0) == 0)
+    zero_reuse = sum(1 for e in fast_kv_warm if (_num(e.get("cached_tokens")) or 0) == 0)
+    zero_reuse_all = sum(1 for e in fast_kv if (_num(e.get("cached_tokens")) or 0) == 0)
 
     metrics: dict[str, Any] = {
         "fast_ttft_p50_ms": _percentile(fast_ttft, 0.50) if fast_ttft else None,
@@ -108,7 +115,9 @@ def compute_metrics(events: list[dict[str, Any]], *, window: int = 200, runtime_
         "reflect_light_p50_ms": _percentile(r_light, 0.50) if r_light else None,
         "reflect_light_p95_ms": _percentile(r_light, 0.95) if r_light else None,
         "reflect_full_p50_ms": _percentile(r_full, 0.50) if r_full else None,
-        "kv_zero_reuse_rate": _rate(zero_reuse, len(fast_kv)),
+        "kv_zero_reuse_rate": _rate(zero_reuse, len(fast_kv_warm)),
+        "kv_zero_reuse_rate_all": _rate(zero_reuse_all, len(fast_kv)),
+        "kv_sync_requests": sync_kv,
         "cancel_ack_p50_ms": _percentile(cancel_acks, 0.50) if cancel_acks else None,
         "cancel_done_p95_ms": _percentile(cancel_dones, 0.95) if cancel_dones else None,
         "engine_stopped_rate": _rate(engine_stopped, len(cancel_done_events)),
@@ -119,6 +128,7 @@ def compute_metrics(events: list[dict[str, Any]], *, window: int = 200, runtime_
     samples = {
         "fast_ok": len(fast_ok),
         "fast_kv": len(fast_kv),
+        "fast_kv_warm": len(fast_kv_warm),
         "reflect_light": len(r_light),
         "reflect_full": len(r_full),
         "cancel_ack": len(cancel_acks),
@@ -168,7 +178,7 @@ def evaluate_regressions(
         n = samples.get({
             "fast_ttft_p50_ms": "fast_ok", "fast_ttft_p95_ms": "fast_ok", "fast_total_p50_ms": "fast_ok",
             "reflect_light_p50_ms": "reflect_light", "reflect_light_p95_ms": "reflect_light",
-            "reflect_full_p50_ms": "reflect_full", "kv_zero_reuse_rate": "fast_kv",
+            "reflect_full_p50_ms": "reflect_full", "kv_zero_reuse_rate": "fast_kv_warm",
             "cancel_ack_p50_ms": "cancel_ack", "cancel_done_p95_ms": "cancel_done",
             "error_rate": "llm_end", "image_upload_ratio": "image_transfer", "fallback_rate": "request_start",
         }.get(metric, "llm_end"), 0)

@@ -190,3 +190,32 @@ def test_monitor_loop_logs_regression_event_dedup(tmp_path, monkeypatch):
         perf.set_logger(prev)
     reg_events = [e for e in events if e[0] == "perf.regression"]
     assert len(reg_events) == 1 and reg_events[0][1]["count"] >= 1
+
+
+def test_kv_zero_reuse_excludes_cold_session_sync_requests():
+    evs = []
+    t = 1000.0
+
+    def add(**kw):
+        nonlocal t
+        t += 0.1
+        evs.append({"mono": t, "kind": "llm.request.end", "trace_id": "tr", "session_id": "s",
+                    "call": "fast", "status": "ok", "prompt_tokens": 1000,
+                    "ttft_ms": 300.0, "total_ms": 500.0, **kw})
+
+    for _ in range(8):
+        add(cached_tokens=900, session_op="append")
+    for _ in range(2):
+        add(cached_tokens=0, session_op="sync")
+    add(cached_tokens=0, session_op="append")
+    rep = compute_metrics(evs, window=200)
+    assert rep["metrics"]["kv_zero_reuse_rate"] == round(1 / 9, 4)
+    assert rep["metrics"]["kv_zero_reuse_rate_all"] == round(3 / 11, 4)
+    assert rep["metrics"]["kv_sync_requests"] == 2
+    assert rep["samples"]["fast_kv"] == 11 and rep["samples"]["fast_kv_warm"] == 9
+    # Events from older timelines without session_op behave exactly as before
+    for e in evs:
+        e.pop("session_op", None)
+    rep2 = compute_metrics(evs, window=200)
+    assert rep2["metrics"]["kv_zero_reuse_rate"] == round(3 / 11, 4)
+    assert rep2["samples"]["fast_kv_warm"] == 11

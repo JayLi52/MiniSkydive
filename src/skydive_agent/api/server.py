@@ -47,6 +47,7 @@ from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .perf_dashboard import PERF_HTML, build_perf_summary
+from .perf_regression import regression_interval_s, regression_monitor_loop, run_regression_check
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
 
@@ -183,15 +184,22 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     rt = runtime or SkyDiveRuntime(cfg)
     set_default_display_target(rt.cfg.agent.display_target)
     sessions = SessionManager(rt)
-    asr_selection_id = 0
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         if hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
+        _reg_stop = asyncio.Event()
+        _reg_task: asyncio.Task[Any] | None = None
+        if regression_interval_s() > 0:
+            _reg_task = asyncio.create_task(regression_monitor_loop(_reg_stop))
         try:
             yield
         finally:
+            _reg_stop.set()
+            if _reg_task is not None:
+                _reg_task.cancel()
+                await asyncio.gather(_reg_task, return_exceptions=True)
             await sessions.aclose_all()
 
     async def _safe_prewarm(asr_obj: Any) -> None:
@@ -249,7 +257,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         )
 
     async def update_config(req: Request) -> JSONResponse:
-        nonlocal asr_selection_id
         body = await req.json()
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}
         asr_in = dict(body.get("asr")) if isinstance(body.get("asr"), dict) else {}
@@ -324,10 +331,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             disp_in = body["agent"].get("display_target")
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
-        asr_mode = asr_in["mode"].strip() if isinstance(asr_in.get("mode"), str) else ""
-        profile = asr_in["local_profile"].strip() if isinstance(asr_in.get("local_profile"), str) else ""
-        if asr_mode or profile:
-            asr_selection_id += 1
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
@@ -361,10 +364,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
-            if asr_mode:
-                r.cfg.asr.mode = asr_mode
-            if profile:
-                r.cfg.asr.local_profile = normalize_local_asr_profile(profile)
+            if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
+                r.cfg.asr.mode = asr_in["mode"].strip()
+            if isinstance(asr_in.get("local_profile"), str) and asr_in["local_profile"].strip():
+                r.cfg.asr.local_profile = normalize_local_asr_profile(asr_in["local_profile"])
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():
                 r.cfg.asr.endpoint = asr_in["endpoint"].strip()
             if isinstance(asr_in.get("model"), str) and asr_in["model"].strip():
@@ -719,7 +722,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return JSONResponse(info)
 
     async def select_asr_model(req: Request) -> JSONResponse:
-        nonlocal asr_selection_id
         try:
             body = await req.json()
         except Exception:
@@ -731,7 +733,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             matched = next((p for p in REMOTE_ASR_PRESETS if p["id"] == preset_id), None)
             if matched is None:
                 return JSONResponse({"ok": False, "error": f"unknown preset: {preset_id}"}, status_code=400)
-            asr_selection_id += 1
             for r in all_rts:
                 r.cfg.asr.mode = "http"
                 r.cfg.asr.endpoint = matched["endpoint"]
@@ -744,35 +745,32 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             return JSONResponse({"ok": False, "error": "missing profile or preset"}, status_code=400)
         prof_id = normalize_local_asr_profile(raw_prof)
         download_async = bool(body.get("download_async", True))
-        asr_selection_id += 1
-        selection = asr_selection_id
-
-        def _activate_if_current() -> bool:
-            # Finish caching older downloads without undoing a newer selection.
-            if selection != asr_selection_id:
-                return False
-            for r in [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]:
-                r.cfg.asr.mode = "local"
-                r.cfg.asr.local_profile = prof_id
-            return True
 
         async def _download_and_activate() -> None:
             try:
                 await asyncio.to_thread(ensure_local_asr_profile_model, prof_id, configured=rt.cfg.asr.local_model_dir)
-                if _activate_if_current() and hasattr(rt.asr, "prewarm"):
+                for r in [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]:
+                    r.cfg.asr.mode = "local"
+                    r.cfg.asr.local_profile = prof_id
+                if hasattr(rt.asr, "prewarm"):
                     await _safe_prewarm(rt.asr)
             except Exception as exc:
                 print(f"[ASR] Profile '{prof_id}' download/load error: {exc}", flush=True)
 
         if download_async:
             if is_local_asr_profile_installed(prof_id, configured=rt.cfg.asr.local_model_dir):
-                _activate_if_current()
+                for r in all_rts:
+                    r.cfg.asr.mode = "local"
+                    r.cfg.asr.local_profile = prof_id
             asyncio.create_task(_download_and_activate())
             info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
             return JSONResponse({"ok": True, "requested_profile": prof_id, **info})
         else:
             await asyncio.to_thread(ensure_local_asr_profile_model, prof_id, configured=rt.cfg.asr.local_model_dir)
-            if _activate_if_current() and hasattr(rt.asr, "prewarm"):
+            for r in all_rts:
+                r.cfg.asr.mode = "local"
+                r.cfg.asr.local_profile = prof_id
+            if hasattr(rt.asr, "prewarm"):
                 asyncio.create_task(_safe_prewarm(rt.asr))
 
         info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
@@ -794,6 +792,23 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         data = await asyncio.to_thread(lambda: build_perf_summary(limit=limit))
         return JSONResponse(data)
 
+    async def perf_regressions(req: Request) -> JSONResponse:
+        try:
+            window = int(req.query_params.get("window") or 200)
+        except ValueError:
+            window = 200
+        try:
+            ratio = float(req.query_params.get("ratio") or 1.3)
+        except ValueError:
+            ratio = 1.3
+        use_baseline = (req.query_params.get("baseline") or "auto").strip().lower() not in ("0", "false", "off", "none")
+        include_untraced = (req.query_params.get("include_untraced") or "0").strip().lower() in ("1", "true", "yes", "on")
+        data = await asyncio.to_thread(
+            lambda: run_regression_check(window=window, ratio=ratio, use_baseline=use_baseline,
+                                        runtime_only=not include_untraced)
+        )
+        return JSONResponse(data)
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
@@ -801,6 +816,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/perf", perf_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
             Route("/v1/perf/summary", perf_summary, methods=["GET"]),
+            Route("/v1/perf/regressions", perf_regressions, methods=["GET"]),
             Route("/v1/shutdown", shutdown_server, methods=["POST"]),
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import statistics
 import sys
 import time
@@ -27,6 +28,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE = ROOT.parent
 sys.path.insert(0, str(ROOT / "src"))
+os.environ.setdefault("SKYDIVE_PERF_DISABLED", "1")  # keep benchmark traffic out of the production regression timeline
 
 from skydive_agent.config import load_config  # noqa: E402
 from skydive_agent.llm.ws_client import WsDualModeLLM  # noqa: E402

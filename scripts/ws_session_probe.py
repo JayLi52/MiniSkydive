@@ -27,6 +27,7 @@ import websockets
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+os.environ.setdefault("SKYDIVE_PERF_DISABLED", "1")  # keep probe traffic out of the production regression timeline
 
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import LLMRequestCancelled

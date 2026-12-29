@@ -923,6 +923,54 @@ class SkyDiveRuntime:
         compacted.append(picked[-1])
         return compacted[0], compacted[1:]
 
+    def _select_keyframes(
+        self,
+        frames: list[ScreenFrame],
+        last_attached: ScreenFrame | None,
+        *,
+        max_frames: int = 5,
+    ) -> tuple[ScreenFrame | None, list[ScreenFrame], list[ScreenFrame]]:
+        """Dynamic keyframe visual history (winning strategy from the visual-history A/B eval).
+
+        Attach only frames that visibly changed (>= dynamic_keyframe_min_diff) vs the last attached
+        keyframe, skipping visually duplicate screenshots (the model keeps the previously attached
+        frame). Returns (primary, extras, skipped_frames); appended text notes reference skipped seqs
+        so the prompt stays append-only (KV prefix stable).
+        """
+        if not frames:
+            return None, [], []
+        if not self.cfg.agent.dynamic_keyframes:
+            primary, extras = self._sample_motion_frames(frames, max_frames=max_frames)
+            return primary, extras, []
+        thr = float(self.cfg.agent.dynamic_keyframe_min_diff)
+        changed: list[ScreenFrame] = []
+        skipped: list[ScreenFrame] = []
+        ref = last_attached
+        for fr in frames:
+            if ref is None:
+                if not changed or changed[-1].seq != fr.seq:
+                    changed.append(fr)
+                ref = changed[-1]
+                continue
+            if fr.seq == ref.seq and fr.jpeg_bytes == ref.jpeg_bytes:
+                skipped.append(fr)
+                continue
+            try:
+                diff = self._visual_diff_ratio(ref.jpeg_bytes, fr.jpeg_bytes)
+            except Exception:
+                diff = 1.0
+            if diff >= thr:
+                changed.append(fr)
+                ref = fr
+            else:
+                skipped.append(fr)
+        if not changed:
+            return None, [], skipped
+        primary, extras = self._sample_motion_frames(changed, max_frames=max_frames)
+        shown_seqs = {f.seq for f in ([primary] if primary else []) + extras}
+        skipped.extend(f for f in changed if f.seq not in shown_seqs)
+        return primary, extras, skipped
+
     def push_live_stream_update(
         self,
         *,
@@ -1134,6 +1182,7 @@ class SkyDiveRuntime:
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
         post_action_stale_note = ""
+        last_attached_frame: ScreenFrame | None = None
         recent_signatures: list[str] = []
         consecutive_waits = 0
         last_gui_changed = False
@@ -1172,6 +1221,8 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
+                keyframe_note = ""
+                keyframe_ref_frame: ScreenFrame | None = None
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1257,17 +1308,29 @@ class SkyDiveRuntime:
                         live_frames.sort(key=lambda fr: (fr.ts, fr.seq))
                     pending_fast_frame = None
                     motion_note = ""
+                    skipped_frames: list[ScreenFrame] = []
                     if len(live_frames) >= 2:
                         had_live_motion = True
-                        attach_frame, attach_extra_frames = self._sample_motion_frames(live_frames, max_frames=5)
-                        shown_frames = ([attach_frame] if attach_frame else []) + attach_extra_frames
-                        seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
-                        motion_note = (
-                            f"Motion sequence attached ({len(shown_frames)} chronological frames: {seq_desc}; "
-                            "the last attached image is the current live screen).\n"
+                        attach_frame, attach_extra_frames, skipped_frames = self._select_keyframes(
+                            live_frames, last_attached_frame, max_frames=5
                         )
+                        shown_frames = ([attach_frame] if attach_frame else []) + attach_extra_frames
+                        if shown_frames:
+                            seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
+                            skipped_desc = (
+                                f"; {len(skipped_frames)} unchanged/extra frame(s) skipped: "
+                                + ",".join(f"seq={f.seq}" for f in skipped_frames[:6])
+                                if skipped_frames
+                                else ""
+                            )
+                            motion_note = (
+                                f"Motion sequence attached ({len(shown_frames)} chronological frames: {seq_desc}{skipped_desc}; "
+                                "the last attached image is the current live screen).\n"
+                            )
                     elif len(live_frames) == 1:
-                        attach_frame = live_frames[0]
+                        attach_frame, attach_extra_frames, skipped_frames = self._select_keyframes(
+                            live_frames, last_attached_frame, max_frames=5
+                        )
                     else:
                         attach_frame = None
                     stream_notes = ""
@@ -1277,6 +1340,14 @@ class SkyDiveRuntime:
                     self._live_speech_event.clear()
                     plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                    if res_frame is None and skipped_frames:
+                        keyframe_ref_frame = last_attached_frame or skipped_frames[0]
+                        res_frame = keyframe_ref_frame
+                        keyframe_note = (
+                            f"Screen unchanged since previously attached screenshot seq={keyframe_ref_frame.seq} "
+                            f"(new capture seq={skipped_frames[-1].seq} archived in {self.history.history_path}); "
+                            "use the previously attached screenshot for coordinates.\n"
+                        )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
@@ -1285,6 +1356,7 @@ class SkyDiveRuntime:
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
+                        f"{keyframe_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
@@ -1302,16 +1374,26 @@ class SkyDiveRuntime:
                     think_update_note = ""
                     if post_think_frames:
                         had_live_motion = len(post_think_frames) >= 2
-                        attach_frame, attach_extra_frames = self._sample_motion_frames(post_think_frames, max_frames=5)
-                        seq_span = (
-                            f"seq={post_think_frames[0].seq}..{post_think_frames[-1].seq}"
-                            if len(post_think_frames) > 1
-                            else f"seq={post_think_frames[-1].seq}"
+                        attach_frame, attach_extra_frames, skipped_think = self._select_keyframes(
+                            post_think_frames, last_attached_frame, max_frames=5
                         )
-                        think_update_note = (
-                            f"Live screen updated while planning ({len(post_think_frames)} frame(s) archived: {seq_span}). "
-                            "Verify the latest live screenshot below before acting (re-ground coordinates or adapt if the scene moved).\n"
-                        )
+                        if attach_frame is not None or attach_extra_frames:
+                            seq_span = (
+                                f"seq={post_think_frames[0].seq}..{post_think_frames[-1].seq}"
+                                if len(post_think_frames) > 1
+                                else f"seq={post_think_frames[-1].seq}"
+                            )
+                            think_update_note = (
+                                f"Live screen updated while planning ({len(post_think_frames)} frame(s) archived: {seq_span}). "
+                                "Verify the latest live screenshot below before acting (re-ground coordinates or adapt if the scene moved).\n"
+                            )
+                        elif skipped_think:
+                            keyframe_ref_frame = last_attached_frame or skipped_think[0]
+                            think_update_note = (
+                                f"Screen unchanged since previously attached screenshot seq={keyframe_ref_frame.seq} "
+                                f"(new capture seq={skipped_think[-1].seq} archived in {self.history.history_path}); "
+                                "use the previously attached screenshot for coordinates.\n"
+                            )
                         post_think_frames = []
                     stream_notes = ""
                     if self._live_stream_notes:
@@ -1323,7 +1405,7 @@ class SkyDiveRuntime:
                         if recalled_history
                         else "\n"
                     )
-                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                    res_frame = (attach_extra_frames[-1] if attach_extra_frames else attach_frame) or keyframe_ref_frame
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
@@ -1341,6 +1423,7 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                    last_attached_frame = latest_attached
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
                 t_asm = time.monotonic()
@@ -1632,9 +1715,10 @@ class SkyDiveRuntime:
                 if had_gui_action:
                     # Track the latest GUI action's fresh post-action screen change for the ordinary-operation
                     # deterministic completion check (computed before the pointer marker annotation).
-                    if attach_frame is not None and post_frame is not None and post_frame_fresh:
+                    diff_base = attach_frame or last_attached_frame
+                    if diff_base is not None and post_frame is not None and post_frame_fresh:
                         try:
-                            last_gui_diff = self._visual_diff_ratio(attach_frame.jpeg_bytes, post_frame.jpeg_bytes)
+                            last_gui_diff = self._visual_diff_ratio(diff_base.jpeg_bytes, post_frame.jpeg_bytes)
                         except Exception:
                             last_gui_diff = None
                     else:

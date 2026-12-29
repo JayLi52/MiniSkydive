@@ -90,6 +90,8 @@ fast_burst_max_steps = 12
 reflect_mode = "smart"  # "smart": skip slow reflect for pure non-GUI Q&A (say/done ok); GUI/tasks still verified | "always"
 reflect_lightweight = true  # ordinary OK steps: prefix-sharing no-thinking reflect (KV reuse); errors/loops keep full thinking reflect
 reflect_fast_accept = true  # ordinary GUI action + fast done + all ok + fresh visible screen change >=1% -> deterministic check passes, skip LLM reflect (target <=500ms/near 0)
+dynamic_keyframes = true  # visual history A/B winner: attach only visually changed keyframes; skip unchanged duplicate screenshots (reference previous seq)
+dynamic_keyframe_min_diff = 0.01  # min visual diff ratio vs last attached keyframe to attach a new screenshot
 coord_space = "pixel"
 display_target = "auto"  # "auto" (follow active cursor/window screen) | monitor ID ("1", "2", ...)
 dry_run = false

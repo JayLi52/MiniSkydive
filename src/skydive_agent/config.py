@@ -196,6 +196,8 @@ class AgentConfig:
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     reflect_lightweight: bool = True  # ordinary OK steps use prefix-sharing no-thinking reflect; errors/loops use full reflect
+    reflect_fast_accept: bool = False  # deterministic completion check for ordinary GUI actions (fast done + all ok + fresh visible screen change -> skip LLM reflect); enabled in config.toml
+    reflect_fast_accept_min_diff: float = 0.01  # minimum visual diff ratio required for deterministic fast accept
     fresh_context_per_task: bool = False  # 新任务（上一任务已结束）清空活跃上下文，避免历史 token 堆积；改口保留
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
@@ -364,6 +366,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.display_target = v.strip()
     if v := os.environ.get("SKYDIVE_REFLECT_LIGHTWEIGHT"):
         cfg.agent.reflect_lightweight = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_REFLECT_FAST_ACCEPT"):
+        cfg.agent.reflect_fast_accept = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):

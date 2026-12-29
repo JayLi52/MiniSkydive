@@ -1136,6 +1136,9 @@ class SkyDiveRuntime:
         post_action_stale_note = ""
         recent_signatures: list[str] = []
         consecutive_waits = 0
+        last_gui_changed = False
+        last_gui_fresh = True
+        last_gui_diff: float | None = None
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
@@ -1626,6 +1629,22 @@ class SkyDiveRuntime:
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
+                if had_gui_action:
+                    # Track the latest GUI action's fresh post-action screen change for the ordinary-operation
+                    # deterministic completion check (computed before the pointer marker annotation).
+                    if attach_frame is not None and post_frame is not None and post_frame_fresh:
+                        try:
+                            last_gui_diff = self._visual_diff_ratio(attach_frame.jpeg_bytes, post_frame.jpeg_bytes)
+                        except Exception:
+                            last_gui_diff = None
+                    else:
+                        last_gui_diff = None
+                    last_gui_fresh = bool(post_frame_fresh)
+                    last_gui_changed = bool(
+                        last_gui_fresh
+                        and last_gui_diff is not None
+                        and last_gui_diff >= float(self.cfg.agent.reflect_fast_accept_min_diff)
+                    )
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1751,6 +1770,42 @@ class SkyDiveRuntime:
                             elapsed_ms=round(cleanup.elapsed_ms, 1),
                         )
                     needs_reflect = False
+
+                # P0-7 ordinary-operation lightweight completion check: when the fast model explicitly emits
+                # `done`, every action succeeded (ordinary verbs, no escalate), and the fresh post-action
+                # screenshot visibly changed (expected screen change), deterministic checks pass and the
+                # slow LLM reflect is skipped (near-zero reflect blocking). Failures, loops, no visible screen
+                # change, uncertain/noop, burst cap, or disabled config keep lightweight/full LLM reflect.
+                fast_accept_diff = last_gui_diff
+                fast_accepted = False
+                if needs_reflect and self.cfg.agent.reflect_fast_accept:
+                    ordinary_verbs = frozenset({
+                        "click", "double_click", "right_click", "move", "scroll", "type", "press",
+                        "hotkey", "wait", "open_app", "open_url", "say", "done", "noop",
+                    })
+                    fast_accepted = bool(
+                        fast_emitted_done
+                        and not had_error
+                        and consecutive_waits < 6
+                        and not fast_escalated
+                        and not fast_gave_up_noop
+                        and not repeated_same_action
+                        and not hit_burst_cap
+                        and not empty_stop
+                        and bool(burst_action_results)
+                        and all(r.ok and not r.error for r in burst_action_results)
+                        and all(r.command.verb.lower() in ordinary_verbs for r in burst_action_results)
+                        and any(r.command.verb not in ("say", "done", "noop", *_OVERLAY_VERBS) for r in burst_action_results)
+                        and last_gui_changed
+                        and fast_accept_diff is not None
+                    )
+                    if fast_accepted:
+                        perf.perf_event(
+                            "reflect.fast_accept", step=step,
+                            diff_ratio=round(float(fast_accept_diff), 4),
+                            actions=len(burst_action_results),
+                        )
+                        needs_reflect = False
 
                 if not needs_reflect:
                     all_steps.append({

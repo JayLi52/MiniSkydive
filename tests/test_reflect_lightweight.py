@@ -7,6 +7,8 @@ from typing import Any
 
 from PIL import Image
 
+import time
+
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent.reflector import PostActionReflector
 from skydive_agent.agent.runtime import SkyDiveRuntime
@@ -14,6 +16,7 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, ContextConfig
 from skydive_agent.context.memory import SharedKVCacheMemory32K
 from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.types import ActionResult, ScreenFrame
 
 
 class _ReflectLLM:
@@ -74,9 +77,9 @@ def test_reflector_lightweight_invalid_json_falls_back_to_full_without_duplicati
     assert "interrupted by user" not in dumped
 
 
-def _jpeg() -> bytes:
+def _jpeg(color=(30, 60, 90)) -> bytes:
     buf = BytesIO()
-    Image.new("RGB", (320, 180), (30, 60, 90)).save(buf, format="JPEG", quality=75)
+    Image.new("RGB", (320, 180), color).save(buf, format="JPEG", quality=75)
     return buf.getvalue()
 
 
@@ -105,7 +108,7 @@ class _AgentLLM:
         return None
 
 
-def _mk_runtime(tmp_path, llm):
+def _mk_runtime(tmp_path, llm, *, reflect_fast_accept=False, frame_provider=None, executor=None, fast_burst_max_steps=1):
     cfg = AppConfig()
     cfg.context.runs_dir = str(tmp_path / "runs")
     cfg.agent.dry_run = True
@@ -113,8 +116,9 @@ def _mk_runtime(tmp_path, llm):
     cfg.agent.early_action_on_partial = False
     cfg.agent.reflect_mode = "always"
     cfg.agent.reflect_lightweight = True
-    cfg.agent.fast_burst_max_steps = 1
-    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=DryRunExecutor())
+    cfg.agent.reflect_fast_accept = reflect_fast_accept
+    cfg.agent.fast_burst_max_steps = fast_burst_max_steps
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=executor or DryRunExecutor(), frame_provider=frame_provider)
     rt.update_frame(_jpeg(), 320, 180, label="screen")
     return rt
 
@@ -143,3 +147,106 @@ def test_runtime_uses_lightweight_reflect_for_ok_and_full_for_unfinished_burst(t
     res2, llm2 = asyncio.run(run_full())
     assert res2["status"] == "paused"
     assert llm2.full_calls == 1 and llm2.light_calls == 0
+
+
+def _changed_provider(color=(220, 200, 40)):
+    """First capture returns the initial dark frame; later captures return a visibly changed frame."""
+    calls = {"n": 0}
+
+    def provider(seq: int) -> ScreenFrame:
+        n = calls["n"]
+        calls["n"] += 1
+        jpeg = _jpeg() if n == 0 else _jpeg(color)
+        return ScreenFrame(jpeg_bytes=jpeg, width=320, height=180, seq=seq, ts=time.time() + 10.0)
+
+    return provider
+
+
+def test_runtime_fast_accept_skips_llm_reflect_after_visible_ok_action(tmp_path):
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+
+    async def run():
+        llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], completed_json)
+        rt = _mk_runtime(tmp_path, llm, reflect_fast_accept=True, frame_provider=_changed_provider())
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run())
+    assert res["status"] == "completed"
+    assert llm.light_calls == 0 and llm.full_calls == 0
+    assert res["steps"][0]["reflection"] is None
+
+
+def test_runtime_fast_accept_requires_visible_screen_change(tmp_path):
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    same = _jpeg()
+
+    def same_provider(seq: int) -> ScreenFrame:
+        return ScreenFrame(jpeg_bytes=same, width=320, height=180, seq=seq, ts=time.time() + 10.0)
+
+    async def run():
+        llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], completed_json)
+        rt = _mk_runtime(tmp_path, llm, reflect_fast_accept=True, frame_provider=same_provider)
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run())
+    assert res["status"] == "completed"
+    assert llm.light_calls == 1 and llm.full_calls == 0
+
+
+def test_runtime_fast_accept_disabled_or_failed_action_keeps_reflect(tmp_path):
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    paused_json = '{"task_completed": false, "should_continue": false, "next_action_plan": ""}'
+
+    async def run_disabled():
+        llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], completed_json)
+        rt = _mk_runtime(tmp_path / "disabled", llm, reflect_fast_accept=False, frame_provider=_changed_provider((230, 50, 50)))
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run_disabled())
+    assert res["status"] == "completed" and llm.light_calls == 1 and llm.full_calls == 0
+
+    class _FailExecutor:
+        async def execute(self, cmd, frame):
+            return ActionResult(command=cmd, ok=False, error="boom", elapsed_ms=1.0)
+
+    async def run_failed():
+        llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], paused_json)
+        rt = _mk_runtime(
+            tmp_path / "failed", llm, reflect_fast_accept=True,
+            frame_provider=_changed_provider((230, 50, 50)), executor=_FailExecutor(),
+        )
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res2, llm2 = asyncio.run(run_failed())
+    assert res2["status"] == "paused" and llm2.full_calls == 1 and llm2.light_calls == 0
+
+
+def test_runtime_fast_accept_works_for_multistep_click_then_done(tmp_path):
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+
+    class _TwoTurnLLM(_AgentLLM):
+        def __init__(self):
+            super().__init__([], completed_json)
+            self.turns = iter(["click 1 1\n", 'done "ok"\n'])
+
+        async def stream_fast_action(self, messages):
+            for chunk in next(self.turns):
+                yield chunk
+
+    async def run():
+        llm = _TwoTurnLLM()
+        rt = _mk_runtime(
+            tmp_path, llm, reflect_fast_accept=True,
+            frame_provider=_changed_provider(), fast_burst_max_steps=3,
+        )
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run())
+    assert res["status"] == "completed"
+    assert llm.light_calls == 0 and llm.full_calls == 0
+    assert all(s["reflection"] is None for s in res["steps"])

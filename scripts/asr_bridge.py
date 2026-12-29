@@ -112,15 +112,25 @@ def extract_terms(text: str) -> list[str]:
     return out
 
 
+def _hotword_file() -> str:
+    """Resolve the personalized hotword file at call time so /v1/asr/hotwords edits apply live."""
+    try:
+        from skydive_agent.audio.asr_hotwords import hotword_file_path
+        return str(hotword_file_path())
+    except Exception:
+        return os.environ.get("SKYDIVE_ASR_HOTWORD_FILE") or HOTWORD_FILE
+
+
 def load_custom_hotwords() -> list[str]:
     """User hotwords from SKYDIVE_ASR_HOTWORDS_EXTRA and the optional hotword file (one/comma per line)."""
     raw: list[str] = []
     extra = os.environ.get("SKYDIVE_ASR_HOTWORDS_EXTRA", "")
     if extra:
         raw.extend(re.split(r"[,，;；\n]+", extra))
+    hotword_file = _hotword_file()
     try:
-        if os.path.isfile(HOTWORD_FILE):
-            with open(HOTWORD_FILE, encoding="utf-8") as f:
+        if os.path.isfile(hotword_file):
+            with open(hotword_file, encoding="utf-8") as f:
                 for line in f:
                     line = line.split("#", 1)[0]
                     raw.extend(re.split(r"[,，;；]+", line))

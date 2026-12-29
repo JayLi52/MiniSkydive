@@ -440,14 +440,24 @@ _DESTRUCTIVE_PARTIAL_RE = re.compile(
     re.IGNORECASE,
 )
 _OPEN_VERB_RE = re.compile(
-    r"(?:打开|启动|切到|切换|进入|回到|进一下|开一下|\b(?:open|launch|start|go to|visit|switch to)\b)",
+    r"(?:打开|启动|切到|切换|进入|回到|进一下|开一下|点开|打开一下|开个|\b(?:open|launch|start|go to|visit|switch to|show|focus|bring up)\b)",
     re.IGNORECASE,
 )
 _INSTANT_SITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:bilibili|b站|哔哩哔哩|beli\s*beli)", re.IGNORECASE), "https://www.bilibili.com"),
+    (re.compile(r"(?:知乎|\bzhihu\b)", re.IGNORECASE), "https://www.zhihu.com"),
+    (re.compile(r"(?:微博|\bweibo\b)", re.IGNORECASE), "https://weibo.com"),
+    (re.compile(r"(?:小红书|\brednote\b|\bxiaohongshu\b)", re.IGNORECASE), "https://www.xiaohongshu.com"),
+    (re.compile(r"(?:豆瓣|\bdouban\b)", re.IGNORECASE), "https://www.douban.com"),
+    (re.compile(r"(?:腾讯视频|\bv\.qq\.com\b)", re.IGNORECASE), "https://v.qq.com"),
+    (re.compile(r"(?:爱奇艺|\biqiyi\b)", re.IGNORECASE), "https://www.iqiyi.com"),
+    (re.compile(r"(?:优酷|\byouku\b)", re.IGNORECASE), "https://www.youku.com"),
     (re.compile(r"\bgithub\b", re.IGNORECASE), "https://github.com"),
     (re.compile(r"\barxiv\b", re.IGNORECASE), "https://arxiv.org"),
     (re.compile(r"(?:\byoutube\b|油管)", re.IGNORECASE), "https://www.youtube.com"),
+    (re.compile(r"(?:\bstack\s*overflow\b|\bstackoverflow\b)", re.IGNORECASE), "https://stackoverflow.com"),
+    (re.compile(r"(?:必应|\bbing\b)", re.IGNORECASE), "https://www.bing.com"),
+    (re.compile(r"(?:推特|\btwitter\b)", re.IGNORECASE), "https://twitter.com"),
     (re.compile(r"(?:\bgoogle\b|谷歌搜索)", re.IGNORECASE), "https://www.google.com"),
     (re.compile(r"(?:百度|\bbaidu\b)", re.IGNORECASE), "https://www.baidu.com"),
 )
@@ -470,6 +480,16 @@ _INSTANT_APP_KEYWORDS: dict[str, tuple[tuple[str, str], ...]] = {
         (r"(?:系统设置|\bsettings\b)", "System Settings"),
         (r"(?:邮件|\bmail\b)", "Mail"),
         (r"(?:日历|\bcalendar\b)", "Calendar"),
+        (r"(?:网易云音乐|\bnetease\s*music\b)", "NeteaseMusic"),
+        (r"(?:音乐|\bmusic\b)", "Music"),
+        (r"(?:钉钉|\bdingtalk\b)", "DingTalk"),
+        (r"(?:预览|\bpreview\b)", "Preview"),
+        (r"(?:活动监视器|\bactivity\s*monitor\b)", "Activity Monitor"),
+        (r"(?:信息|\bmessages\b)", "Messages"),
+        (r"(?:照片|\bphotos\b)", "Photos"),
+        (r"(?:app\s*store)", "App Store"),
+        (r"(?<!高德)(?:地图|\bmaps?\b)", "Maps"),
+        (r"(?:提醒事项|\breminders\b)", "Reminders"),
     ),
     "windows": (
         (r"(?:vs\s*code|visual\s*studio\s*code)", "Visual Studio Code"),
@@ -560,3 +580,12 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         if pat.search(text):
             return ActionCommand(verb="open_app", args={"text": app}, raw=f'open_app "{app}"')
     return None
+
+
+def is_destructive_partial(text: str) -> bool:
+    """True when mid-sentence text contains a side-effecting/irreversible verb that must wait for final ASR."""
+    return bool(_DESTRUCTIVE_PARTIAL_RE.search(text or ""))
+
+
+def has_open_verb(text: str) -> bool:
+    return bool(_OPEN_VERB_RE.search(text or ""))

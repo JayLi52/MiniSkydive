@@ -42,6 +42,13 @@ from ..audio.asr import (
     list_asr_model_profiles,
     normalize_local_asr_profile,
 )
+from ..audio.asr_hotwords import (
+    MAX_TERM_LEN,
+    MAX_TERMS,
+    hotword_file_path,
+    load_user_hotwords,
+    update_user_hotwords,
+)
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import resolve_realtime_provider
@@ -411,7 +418,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def context_stats(req: Request) -> JSONResponse:
         target = sessions.get(_extract_session_id(req))
-        return JSONResponse(target.memory.stats())
+        data = target.memory.stats()
+        if hasattr(target, "task_memory"):
+            data["task_memory"] = target.task_memory.stats()
+        return JSONResponse(data)
 
     async def context_clear(req: Request) -> JSONResponse:
         body: dict[str, Any] = {}
@@ -423,8 +433,53 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             body = {}
         target = sessions.get(_extract_session_id(req, body))
         target.memory.clear()
+        if hasattr(target, "task_memory"):
+            target.task_memory.clear()
         target._initial_frame_recorded = False
-        return JSONResponse({"ok": True, "session_id": target.session_id, "context": target.memory.stats()})
+        return JSONResponse(
+            {
+                "ok": True,
+                "session_id": target.session_id,
+                "context": target.memory.stats(),
+                "task_memory": target.task_memory.stats() if hasattr(target, "task_memory") else None,
+            }
+        )
+
+    async def get_task_memory(req: Request) -> JSONResponse:
+        target = sessions.get(_extract_session_id(req))
+        tm = target.task_memory
+        data = await asyncio.to_thread(tm.to_dict)
+        data["ok"] = True
+        data["digest"] = tm.digest()
+        return JSONResponse(data)
+
+    async def update_task_memory(req: Request) -> JSONResponse:
+        try:
+            raw = await req.body()
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
+        target = sessions.get(_extract_session_id(req, body))
+        tm = target.task_memory
+        if body.get("clear"):
+            tm.clear()
+        elif isinstance(body.get("add_fact"), str) and body["add_fact"].strip():
+            tm.record_facts(body["add_fact"], source="api")
+        elif body.get("finish"):
+            tm.finish_task(str(body.get("status") or "completed"), outcome=str(body.get("outcome") or ""))
+        elif isinstance(body.get("begin_goal"), str) and body["begin_goal"].strip():
+            tm.begin_task(body["begin_goal"], source="api")
+        else:
+            return JSONResponse(
+                {"ok": False, "error": "expected one of: clear, add_fact, finish, begin_goal"},
+                status_code=400,
+            )
+        data = tm.to_dict()
+        data["ok"] = True
+        data["digest"] = tm.digest()
+        return JSONResponse(data)
 
     async def history_tail(req: Request) -> PlainTextResponse:
         target = sessions.get(_extract_session_id(req))
@@ -784,6 +839,68 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     async def perf_page(_req: Request) -> HTMLResponse:
         return HTMLResponse(PERF_HTML)
 
+    async def get_asr_hotwords(_req: Request) -> JSONResponse:
+        def _state() -> dict[str, Any]:
+            p = hotword_file_path()
+            terms = load_user_hotwords(p)
+            return {
+                "ok": True,
+                "path": str(p),
+                "terms": terms,
+                "count": len(terms),
+                "max_terms": MAX_TERMS,
+                "max_term_len": MAX_TERM_LEN,
+            }
+
+        return JSONResponse(await asyncio.to_thread(_state))
+
+    async def update_asr_hotwords(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
+
+        def _term_list(key: str) -> tuple[list[str] | None, str | None]:
+            if key not in body or body[key] is None:
+                return None, None
+            val = body[key]
+            if isinstance(val, str):
+                items = [x for x in re.split(r"[,，;；\n]+", val) if x.strip()]
+            elif isinstance(val, list):
+                if any(not isinstance(x, str) for x in val):
+                    return None, f"{key} must be a list of strings"
+                items = list(val)
+            else:
+                return None, f"{key} must be a string or list of strings"
+            for it in items:
+                cleaned = re.sub(r"\s+", " ", it.strip().strip("。，,.!?！？;；:：、~～\"'`()（）[]【】"))
+                if len(cleaned) > MAX_TERM_LEN:
+                    return None, f"term too long (max {MAX_TERM_LEN} chars)"
+            return items, None
+
+        add, err = _term_list("add")
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=400)
+        remove, err = _term_list("remove")
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=400)
+        set_terms, err = _term_list("set")
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=400)
+        if set_terms is None:
+            set_terms, err = _term_list("terms")
+            if err:
+                return JSONResponse({"ok": False, "error": err}, status_code=400)
+        if add is None and remove is None and set_terms is None:
+            return JSONResponse(
+                {"ok": False, "error": "expected one of: add, remove, set/terms"}, status_code=400
+            )
+        res = await asyncio.to_thread(update_user_hotwords, add=add, remove=remove, set_terms=set_terms)
+        res["ok"] = True
+        return JSONResponse(res)
+
     async def perf_summary(req: Request) -> JSONResponse:
         try:
             limit = int(req.query_params.get("limit") or 100)
@@ -825,6 +942,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/displays", set_displays, methods=["POST"]),
             Route("/v1/asr/models", get_asr_models, methods=["GET"]),
             Route("/v1/asr/models/select", select_asr_model, methods=["POST"]),
+            Route("/v1/asr/hotwords", get_asr_hotwords, methods=["GET"]),
+            Route("/v1/asr/hotwords", update_asr_hotwords, methods=["POST"]),
             Route("/v1/tts/stop", stop_tts, methods=["POST"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
@@ -832,6 +951,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),
             Route("/v1/context/clear", context_clear, methods=["POST"]),
+            Route("/v1/memory/task", get_task_memory, methods=["GET"]),
+            Route("/v1/memory/task", update_task_memory, methods=["POST"]),
             Route("/v1/history", history_tail, methods=["GET"]),
             Route("/v1/input/frame", input_frame, methods=["POST"]),
             Route("/v1/input/text", input_text, methods=["POST"]),

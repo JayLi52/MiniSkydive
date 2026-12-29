@@ -38,6 +38,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
+from ..actions.intent import predict_intent
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -1282,7 +1283,14 @@ class SkydiveAppSession:
 
         cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
         cfg_a = self.runtime.cfg.agent
-        has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
+        prediction = predict_intent(partial, target=self._resolved_target())
+        perf.perf_event(
+            "intent.predict",
+            **prediction.to_dict(),
+            chars=len(partial),
+            stream=True,
+        )
+        has_instant = prediction.command is not None
         if (
             cfg_a.early_action_on_partial
             and (

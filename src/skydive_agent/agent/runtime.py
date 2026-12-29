@@ -29,11 +29,13 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.intent import normalize_partial_key, predict_intent
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
+from ..context.task_memory import TaskMemoryStore
 from ..llm.client import DualModeLLM, LLMRequestCancelled, UnifiedDualModeLLM
 from .. import telemetry as perf
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
@@ -91,7 +93,9 @@ class SkyDiveRuntime:
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
+        self.task_memory = TaskMemoryStore(self.history.session_dir / "task_memory.json")
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space), self.cfg.context)
+        self.memory.set_task_memory_digest_provider(lambda: self.task_memory.digest(max_chars=700))
         self.reflector = PostActionReflector(self.llm)
         self.reflector._barge_wait = self._await_barge_resume
         self._frame_provider = frame_provider
@@ -107,6 +111,12 @@ class SkyDiveRuntime:
                 self.memory.append_assistant(
                     "Understood — prior persistent computer memory loaded.",
                     tag="prior_memory_ack",
+                )
+            task_digest = self.task_memory.digest(max_chars=600)
+            if task_digest:
+                self.memory.append_user(task_digest, frame=None, tag="long_task_memory")
+                self.memory.append_assistant(
+                    "Understood — long-task memory loaded.", tag="long_task_memory_ack"
                 )
         self._subscribers: set[asyncio.Queue[EngineEvent]] = set()
         self._callbacks: list[EventCallback] = []
@@ -127,6 +137,10 @@ class SkyDiveRuntime:
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
+        self._last_partial_key: tuple[str, float] | None = None
+        self._partial_stats: dict[str, int] = {
+            "started": 0, "instant": 0, "queued": 0, "skipped": 0, "deduped": 0, "acted": 0, "noop": 0,
+        }
         self._early_instant_history: set[str] = set()
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
@@ -337,6 +351,8 @@ class SkyDiveRuntime:
             "executor": type(self.executor).__name__,
             "permissions": self._check_permissions(),
             "context": self.memory.stats(),
+            "task_memory": self.task_memory.stats(),
+            "speculative": dict(self._partial_stats),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
@@ -749,6 +765,7 @@ class SkyDiveRuntime:
 
         self._cancel_event.clear()
         self._resume_event.set()
+        self._last_partial_key = None
         self._drop_queued_partial()
         self._early_instant_history.clear()
         self._live_stream_notes.clear()
@@ -781,9 +798,11 @@ class SkyDiveRuntime:
         if not self.cfg.agent.early_action_on_partial or not text:
             return {"status": "skipped", "reason": "disabled_or_empty"}
 
+        prediction = predict_intent(text, target=self._resolved_target())
+
         # 1. Immediate overlay clear or app/site open.
         instant_cmd = (
-            match_instant_partial_prep(text, target=self._resolved_target())
+            (prediction.command if prediction.command is not None else match_instant_partial_prep(text, target=self._resolved_target()))
             if allow_instant_match
             else None
         )
@@ -793,6 +812,7 @@ class SkyDiveRuntime:
                 reason = "already_cleared" if instant_cmd.verb == "clear" else "already_opened"
                 return {"status": "early_noop", "partial": text, "reason": reason}
             self._early_instant_history.add(sig)
+            self._partial_stats["instant"] += 1
             self._pending_partial_text = None
             if self._active_task is not None and not self._active_task.done() and self._state == "early_acting":
                 await self.stop_current(reason="superseded_by_instant_partial")
@@ -815,9 +835,29 @@ class SkyDiveRuntime:
             print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {instant_cmd.raw}", flush=True)
             return {"status": "early_acted", "partial": text, "instant": True, "actions": [res.to_dict()]}
 
-        # 2. If an earlier LLM partial is still in-flight, queue the newest partial so it fires right after
+        # 2. Speculative execution optimization: irreversible/side-effecting partials wait for final ASR
+        #    instead of wasting a fast-LLM roundtrip that the guardrail would block anyway.
+        if not prediction.safe_to_speculate:
+            self._partial_stats["skipped"] += 1
+            perf.perf_event("speculative.skip", reason="destructive_partial", chars=len(text), intent=prediction.kind)
+            return {"status": "early_noop", "partial": text, "reason": "destructive_partial"}
+
+        # 3. Deduplicate ASR partial revisions that only differ by punctuation/whitespace.
+        norm = normalize_partial_key(text)
+        now_mono = time.monotonic()
+        if norm and self._last_partial_key is not None:
+            last_norm, last_mono = self._last_partial_key
+            if norm == last_norm and (now_mono - last_mono) <= 5.0:
+                self._partial_stats["deduped"] += 1
+                perf.perf_event("speculative.skip", reason="duplicate_partial", chars=len(text), intent=prediction.kind)
+                return {"status": "early_noop", "partial": text, "reason": "duplicate_partial"}
+        self._last_partial_key = (norm, now_mono)
+
+        # 4. If an earlier LLM partial is still in-flight, queue the newest partial so it fires right after
         if self._state == "early_acting" and self._active_task is not None and not self._active_task.done():
             self._pending_partial_text = text
+            self._partial_stats["queued"] += 1
+            perf.perf_event("speculative.queued", chars=len(text), intent=prediction.kind)
             return {"status": "queued", "partial": text}
 
         if self._prefill_task is not None and not self._prefill_task.done():
@@ -832,6 +872,8 @@ class SkyDiveRuntime:
         self._pending_partial_text = None
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
+        self._partial_stats["started"] += 1
+        perf.perf_event("speculative.start", chars=len(text), intent=prediction.kind, confidence=prediction.confidence)
         self.history.log_user_input(text, source="voice_partial")
         self._active_task = asyncio.create_task(
             self._run_goal(text, source="voice_partial", early_partial=True)
@@ -1123,6 +1165,10 @@ class SkyDiveRuntime:
         if not proactive_watch and not early_partial:
             self._tasks_processed += 1
             self._user_request_count += 1
+            try:
+                self.task_memory.begin_task(goal, source=source)
+            except Exception:
+                pass
             await self._emit("task.started", goal=goal, source=source)
 
         # Capture/prepare initial screenshot for this turn
@@ -1192,6 +1238,8 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        task_mem_scope = (not proactive_watch) and (not early_partial)
+        last_outcome_text = ""
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1623,6 +1671,13 @@ class SkyDiveRuntime:
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
+                if task_mem_scope:
+                    try:
+                        self.task_memory.record_step(
+                            raw_action_text, ok=all(r.ok for r in step_results)
+                        )
+                    except Exception:
+                        pass
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
                 # capture the updated post-action frame, and return immediately without slow reflection.
@@ -1650,6 +1705,13 @@ class SkyDiveRuntime:
                         final_status = "early_acted"
                     else:
                         final_status = "early_noop"
+                    self._partial_stats["acted" if executed_safe else "noop"] += 1
+                    perf.perf_event(
+                        "speculative.end",
+                        status=final_status,
+                        safe_actions=len(executed_safe),
+                        total_actions=len(step_results),
+                    )
                     all_steps.append({
                         "step": step,
                         "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
@@ -2042,6 +2104,17 @@ class SkyDiveRuntime:
                         elapsed_ms=report.elapsed_ms,
                         reasoning_preview=report.reasoning_content,
                     )
+                    if task_mem_scope:
+                        try:
+                            plan_txt = (decision.next_action_plan or "").strip()
+                            reason_txt = str(decision.reason or "").strip()
+                            self.task_memory.record_facts(
+                                f"{reason_txt}\n{plan_txt}", source="reflection"
+                            )
+                            if plan_txt:
+                                last_outcome_text = plan_txt[:200]
+                        except Exception:
+                            pass
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
@@ -2192,6 +2265,12 @@ class SkyDiveRuntime:
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
+                            if task_mem_scope:
+                                try:
+                                    self.task_memory.record_step(say_cmd.raw, ok=say_res.ok)
+                                    last_outcome_text = say_text[:200]
+                                except Exception:
+                                    pass
                     final_status = "completed"
                     break
                 if not decision.should_continue:
@@ -2229,6 +2308,7 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            final_status = "error"
             await self._emit("error", message=str(exc), goal=goal, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
@@ -2242,6 +2322,11 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            if task_mem_scope:
+                try:
+                    self.task_memory.finish_task(final_status, outcome=last_outcome_text)
+                except Exception:
+                    pass
             self._barge_paused = False
             self._barge_resume_ev = None
             self._turn_ctx = {}

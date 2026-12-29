@@ -22,10 +22,11 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from ..config import ContextConfig
 from ..types import ScreenFrame, format_ts
+from .task_memory import extract_facts
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -91,6 +92,8 @@ class SharedKVCacheMemory32K:
         self._prefill_count: int = 0
         self._last_prefill_ms: float | None = None
         self._archived_lines: list[str] = []
+        self._facts: list[str] = []
+        self._task_memory_digest_provider: Callable[[], str] | None = None
         self._last_reported_prompt_tokens: int | None = None
         self._last_cached_tokens: int | None = None
 
@@ -132,9 +135,31 @@ class SharedKVCacheMemory32K:
         self._last_cached_tokens = None
         return True
 
+    def set_task_memory_digest_provider(self, provider: Callable[[], str] | None) -> None:
+        """Optional long-task-memory digest included in the next compaction summary pair."""
+        self._task_memory_digest_provider = provider
+
+    def _record_turn_facts(self, text: str) -> None:
+        # Ignore prompt/transcript metadata timestamps so wall-clock noise never evicts real facts.
+        cleaned_lines: list[str] = []
+        for line in (text or "").splitlines():
+            s = line.strip()
+            if s.startswith("Timestamp:"):
+                continue
+            s = re.sub(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*", "", s)
+            cleaned_lines.append(s)
+        for fact in extract_facts("\n".join(cleaned_lines), max_facts=8):
+            low = fact.lower()
+            if any(existing.lower() == low for existing in self._facts):
+                continue
+            self._facts.append(fact)
+        if len(self._facts) > 40:
+            self._facts = self._facts[-40:]
+
     def clear(self) -> None:
         self._turns.clear()
         self._archived_lines.clear()
+        self._facts.clear()
         self._evicted_turns = 0
         self._eviction_events = 0
         self._prefix_epoch += 1
@@ -219,6 +244,7 @@ class SharedKVCacheMemory32K:
                 pinned=pinned,
             )
         )
+        self._record_turn_facts(stamped)
         return self._maybe_block_evict()
 
     def append_assistant(self, text: str, *, tag: str = "", ts: float | None = None) -> None:
@@ -226,23 +252,44 @@ class SharedKVCacheMemory32K:
         self._turns.append(
             MemoryTurn(role="assistant", text=text, frame=None, ts=ts if ts is not None else time.time(), tag=tag)
         )
+        self._record_turn_facts(text)
 
     def _build_compaction_pair(self) -> list[MemoryTurn]:
         max_chars = max(400, self.cfg.max_summary_chars)
+        tm_digest = ""
+        if self._task_memory_digest_provider is not None:
+            try:
+                tm_digest = (self._task_memory_digest_provider() or "").strip()
+            except Exception:
+                tm_digest = ""
+        facts_block = ""
+        if self._facts:
+            facts_block = (
+                "[KEY FACTS — visual/context facts preserved across compaction]\n"
+                + "\n".join(f"- {fact}" for fact in self._facts[-15:])
+            )
+        extra_chars = len(facts_block) + len(tm_digest) + 4
+        line_budget = max(200, max_chars - min(extra_chars, max_chars // 2))
         kept_lines: list[str] = []
         used = 0
-        # Keep the newest archived summaries within `max_summary_chars`
+        # Keep the newest archived summaries within `line_budget`
         for line in reversed(self._archived_lines):
-            if used + len(line) + 1 > max_chars and kept_lines:
+            if used + len(line) + 1 > line_budget and kept_lines:
                 break
             kept_lines.append(line)
             used += len(line) + 1
         kept_lines.reverse()
-        summary_text = (
+        sections: list[str] = []
+        if facts_block:
+            sections.append(facts_block)
+        if tm_digest:
+            sections.append(tm_digest)
+        sections.append(
             "[ARCHIVED MEMORY SUMMARY — older middle turns compacted to preserve KV-cache window budget; "
             "full verbatim log & screenshot paths are persisted in history.txt]\n"
             + "\n".join(kept_lines)
         )
+        summary_text = "\n".join(sections)
         now = time.time()
         return [
             MemoryTurn(role="user", text=summary_text, frame=None, ts=now, tag="compaction_summary_user"),
@@ -469,6 +516,7 @@ class SharedKVCacheMemory32K:
             "attached_images": imgs,
             "initial_frame_pinned": has_initial,
             "has_compaction_summary": has_summary,
+            "facts_kept": len(self._facts),
             "evicted_turns": self._evicted_turns,
             "eviction_events": self._eviction_events,
             "prefix_epoch": self._prefix_epoch,

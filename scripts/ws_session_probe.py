@@ -201,17 +201,19 @@ async def probe_pause(args, token: str) -> dict[str, Any]:
         t_pause_send = time.perf_counter()
         rids = await llm.pause_active("probe_pause")
         assert rids and rids[0] == rid
-        seen_ack = await _wait_until(lambda: bool((llm._recent.get(rid) or {}).get("ack_found")), timeout=5)
-        t_ack = (time.perf_counter() - t_pause_send) * 1000.0
+        seen_ack = await _wait_until(lambda: llm._active.get(rid, {}).get("pause_ack_at") is not None, timeout=5)
+        ack_at = llm._active.get(rid, {}).get("pause_ack_at")
+        t_ack = ((ack_at - t_pause_send) * 1000.0) if ack_at else None
         paused = await _wait_until(lambda: bool(llm._active.get(rid, {}).get("paused")), timeout=10)
-        t_done = (time.perf_counter() - t_pause_send) * 1000.0
+        done_at = llm._active.get(rid, {}).get("pause_done_at")
+        t_done = ((done_at - t_pause_send) * 1000.0) if done_at else None
         paused_frame = (llm._recent.get(rid) or {}).get("paused") or {}
         out["pause"] = {
             "rid": rid,
             "pause_ack": seen_ack,
-            "pause_ack_ms": round(t_ack, 1),
+            "pause_ack_ms": round(t_ack, 1) if t_ack is not None else None,
             "paused": paused,
-            "paused_done_ms": round(t_done, 1),
+            "paused_done_ms": round(t_done, 1) if t_done is not None else None,
             "engine_stopped": bool(paused_frame.get("engine_stopped")),
             "finish": paused_frame.get("finish"),
             "paused_chars": paused_frame.get("paused_chars"),
@@ -227,7 +229,10 @@ async def probe_pause(args, token: str) -> dict[str, Any]:
         resumed_tokens: list[str] = []
         first_resumed_ms: float | None = None
         while True:
-            tok = await asyncio.wait_for(anext(stream), timeout=120)
+            try:
+                tok = await asyncio.wait_for(anext(stream), timeout=120)
+            except StopAsyncIteration:
+                break
             if first_resumed_ms is None:
                 first_resumed_ms = (time.perf_counter() - t_resume) * 1000.0
             resumed_tokens.append(tok)
@@ -236,7 +241,7 @@ async def probe_pause(args, token: str) -> dict[str, Any]:
         full_text = "".join(first_tokens) + "".join(resumed_tokens)
         out["resume"] = {
             "resume_ids": resumed,
-            "first_resumed_token_ms": round(first_resumed_ms or 0.0, 1),
+            "first_resumed_token_ms": round(llm.last_resume_first_token_ms or 0.0, 1),
             "total_after_resume_ms": round((time.perf_counter() - t_resume) * 1000.0, 1),
             "resumed_tokens": len(resumed_tokens),
             "resumed_text_head": "".join(resumed_tokens)[:160],
@@ -255,18 +260,28 @@ async def probe_pause(args, token: str) -> dict[str, Any]:
         t_cancel = time.perf_counter()
         await llm.cancel_active("probe_new_input")
         cancelled_ok = False
+        drained_tokens = 0
         try:
-            await asyncio.wait_for(anext(stream2), timeout=10)
+            while True:
+                await asyncio.wait_for(anext(stream2), timeout=5)
+                drained_tokens += 1
         except LLMRequestCancelled:
             cancelled_ok = True
         except StopAsyncIteration:
             cancelled_ok = True
+        except asyncio.TimeoutError:
+            cancelled_ok = False
         cancel_ms = (time.perf_counter() - t_cancel) * 1000.0
+        for _ in range(200):
+            if (llm._recent.get(rid2) or {}).get("done"):
+                break
+            await asyncio.sleep(0.005)
         await stream2.aclose()
         out["cancel_while_paused"] = {
             "rid": rid2,
             "first_token": t1[:40],
             "cancelled": cancelled_ok,
+            "drained_tokens": drained_tokens,
             "cancel_ms": round(cancel_ms, 1),
             "recent_done": (llm._recent.get(rid2) or {}).get("done"),
         }

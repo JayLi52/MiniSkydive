@@ -48,6 +48,7 @@ class WsDualModeLLM:
         self.last_session_info: dict[str, Any] = {}
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
+        self.last_resume_first_token_ms: float | None = None
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
         self._queues: dict[str, asyncio.Queue] = {}
@@ -149,13 +150,15 @@ class WsDualModeLLM:
                         **self._trace_fields(info),
                     )
             elif msg.get("state") == "PAUSE_ACK":
+                info["pause_ack_at"] = time.perf_counter()
+                self._recent.setdefault(rid, {})["pause_ack"] = True
                 perf.perf_event(
                     "llm.pause.ack",
                     request_id=rid,
                     transport=self._transport_name,
                     found=bool(msg.get("found")),
                     matched_kind=msg.get("kind"),
-                    ack_ms=round((time.perf_counter() - info["t_pause"]) * 1000.0, 1)
+                    ack_ms=round((info["pause_ack_at"] - info["t_pause"]) * 1000.0, 1)
                     if info.get("t_pause") is not None else None,
                     **self._trace_fields(info),
                 )
@@ -164,6 +167,7 @@ class WsDualModeLLM:
             if msg.get("paused") and not msg.get("cancelled"):
                 # pause ack: engine stopped and partial is kept by the server; keep the stream alive
                 info["paused"] = True
+                info["pause_done_at"] = time.perf_counter()
                 self._apply_session_done(rid, msg)
                 self._recent.setdefault(rid, {})["paused"] = msg
                 perf.perf_event(
@@ -178,6 +182,7 @@ class WsDualModeLLM:
                 if info.get("resume_requested"):
                     info["resume_requested"] = False
                     info["paused"] = False
+                    info["t_resume"] = time.perf_counter()
                     asyncio.create_task(self._send_control("resume", rid))
                 return
             info["done_seen"] = True
@@ -387,6 +392,7 @@ class WsDualModeLLM:
             if info.get("paused"):
                 info["paused"] = False
                 info["self_pause"] = False
+                info["t_resume"] = time.perf_counter()
                 if await self._send_control("resume", r):
                     sent.append(r)
                     perf.perf_event("llm.pause.resume", request_id=r, transport=self._transport_name,
@@ -612,6 +618,7 @@ class WsDualModeLLM:
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage = {}
         self.last_ttft_ms = None
+        self.last_resume_first_token_ms = None
         self.last_vision_stats = {}
         t0 = time.perf_counter()
         params = self._fast_params()
@@ -631,6 +638,10 @@ class WsDualModeLLM:
                 m = await q.get()
                 t = m.get("type")
                 if t == "token" and m.get("kind") == "content":
+                    if m.get("resumed") and self.last_resume_first_token_ms is None:
+                        info_r = self._active.get(rid) or {}
+                        if info_r.get("t_resume") is not None:
+                            self.last_resume_first_token_ms = (time.perf_counter() - info_r["t_resume"]) * 1000.0
                     if self.last_ttft_ms is None:
                         self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                         perf.perf_event(

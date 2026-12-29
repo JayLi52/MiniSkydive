@@ -30,27 +30,111 @@ import time
 import dashscope
 import websockets
 
+def _port_from_argv() -> int:
+    for a in sys.argv[1:]:
+        if a.isdigit():
+            return int(a)
+    return int(os.environ.get("SKYDIVE_ASR_BRIDGE_PORT", "8090"))
+
+
 MODEL = os.environ.get("SKYDIVE_ASR_MODEL", "fun-asr-realtime")
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("SKYDIVE_ASR_BRIDGE_PORT", "8090"))
+PORT = _port_from_argv()
 API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
 REGION = os.environ.get("SKYDIVE_ASR_REGION", "cn-beijing")
 WORKSPACE = os.environ.get("SKYDIVE_ASR_WORKSPACE", "")
 LANGUAGE = os.environ.get("SKYDIVE_ASR_LANGUAGE", "").strip()
 MAX_SENTENCE_SILENCE = int(os.environ.get("SKYDIVE_ASR_MAX_SENTENCE_SILENCE", "5000") or 5000)
 HOTWORDS_ON = os.environ.get("SKYDIVE_ASR_HOTWORDS", "1") == "1"
-DB_PATH = os.path.expanduser("~/Library/Application Support/Skydive-Agent/hotwords.db")
+DB_PATH = os.environ.get("SKYDIVE_ASR_HOTWORDS_DB") or os.path.expanduser(
+    "~/Library/Application Support/Skydive-Agent/hotwords.db"
+)
+HOTWORD_FILE = os.environ.get("SKYDIVE_ASR_HOTWORD_FILE") or os.path.expanduser(
+    "~/Library/Application Support/Skydive-Agent/asr_hotwords.txt"
+)
 
-_STOP = set("的 是 我 你 他 她 然后 这个 那个 就是 可以 一个 我们 你们 什么 怎么 因为 所以 但是 而且 如果 现在 今天 明天 昨天 一下 一些 这样 那样 知道 觉得 应该 需要".split())
+_STOP = set(
+    "的 是 我 你 他 她 然后 这个 那个 就是 可以 一个 我们 你们 什么 怎么 因为 所以 但是 而且 如果 "
+    "现在 今天 明天 昨天 一下 一些 这样 那样 知道 觉得 应该 需要 "
+    "okay ok yeah yep yes no uh um hm hmm ah oh hello world the and for with you this that are was but not can too"
+    .split()
+)
+_CJK_FRAGMENTS = (
+    "打开", "我说", "那个", "这个", "然后", "帮我", "点击", "输入", "不是", "就是", "现在", "可以",
+    "请把", "以及", "还是", "一下", "一个", "我们", "你们", "什么", "怎么", "因为", "所以", "但是",
+    "而且", "如果", "今天", "明天", "昨天", "取消", "停止", "检查", "查看", "搜索", "发送", "移动",
+    "拖到", "找到", "等于", "的", "和", "是", "了", "吗", "呢", "吧", "把", "请", "我", "你", "他",
+)
+# Built-in domain vocabulary (platform apps + recurring technical terms); user custom terms and learned
+# terms are merged with higher/lower priority in build_hotwords().
+DOMAIN_HOTWORDS = [
+    "Skydive", "MiniSkydive", "Claude Code", "Visual Studio Code", "PyCharm", "Xcode",
+    "Chrome", "Safari", "GitHub", "Docker", "Kubernetes", "PostgreSQL", "Redis",
+    "Qwen", "DeepSeek", "KV Cache", "prefill", "微信", "钉钉", "飞书", "企业微信",
+    "计算器", "终端", "访达", "系统设置", "活动监视器", "截图", "剪贴板",
+]
+
+
+def _clean_term(t: str) -> str:
+    t = (t or "").strip().strip("。，,.!?！？;；:：、~～\"'`()（）[]【】")
+    return re.sub(r"\s+", " ", t)
+
+
+def _valid_learned_term(t: str) -> bool:
+    t = _clean_term(t)
+    if len(t) < 2 or len(t) > 24:
+        return False
+    if t.lower() in _STOP:
+        return False
+    if not re.search(r"[A-Za-z]", t):
+        return False  # learned terms must carry a Latin/tech token (pure CJK noise is rejected)
+    if re.fullmatch(r"[0-9_.\-]+", t):
+        return False
+    if any(frag in t for frag in _CJK_FRAGMENTS):
+        return False
+    return True
 
 
 def extract_terms(text: str) -> list[str]:
-    """启发式抽值得记的词：英文/术语、中英混合串。过滤停用词。"""
-    terms: set[str] = set()
-    for m in re.findall(r"[A-Za-z][A-Za-z0-9_\-\.]{2,}", text):
-        terms.add(m)
-    for m in re.findall(r"[A-Za-z]+[\u4e00-\u9fff]+|[\u4e00-\u9fff]+[A-Za-z]+", text):
-        terms.add(m)
-    return [t for t in terms if t.lower() not in _STOP and len(t) >= 2]
+    """启发式抽值得记的词：英文/术语、中英混合串；过滤停用词与句子碎片。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    src = text or ""
+    for m in re.findall(r"[A-Za-z][A-Za-z0-9_\-\.]{1,}", src):
+        t = _clean_term(m)
+        if _valid_learned_term(t) and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    for m in re.findall(r"[A-Za-z]+[\u4e00-\u9fff]+|[\u4e00-\u9fff]+[A-Za-z]+", src):
+        t = _clean_term(m)
+        if _valid_learned_term(t) and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
+
+
+def load_custom_hotwords() -> list[str]:
+    """User hotwords from SKYDIVE_ASR_HOTWORDS_EXTRA and the optional hotword file (one/comma per line)."""
+    raw: list[str] = []
+    extra = os.environ.get("SKYDIVE_ASR_HOTWORDS_EXTRA", "")
+    if extra:
+        raw.extend(re.split(r"[,，;；\n]+", extra))
+    try:
+        if os.path.isfile(HOTWORD_FILE):
+            with open(HOTWORD_FILE, encoding="utf-8") as f:
+                for line in f:
+                    line = line.split("#", 1)[0]
+                    raw.extend(re.split(r"[,，;；]+", line))
+    except OSError:
+        pass
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in raw:
+        t = _clean_term(x)
+        if not t or len(t) > 40 or t.lower() in seen:
+            continue
+        seen.add(t.lower())
+        out.append(t)
+    return out
 
 
 class HotwordStore:
@@ -78,11 +162,37 @@ class HotwordStore:
     def top(self, n: int = 120) -> list[str]:
         with self.lock:
             rows = self.conn.execute(
-                "SELECT term FROM hw ORDER BY weight DESC, last DESC LIMIT ?", (n,)).fetchall()
-        return [r[0] for r in rows]
+                "SELECT term FROM hw ORDER BY weight DESC, last DESC LIMIT ?", (max(n * 5, 200),)).fetchall()
+        out: list[str] = []
+        seen: set[str] = set()
+        for (raw,) in rows:
+            t = _clean_term(raw)
+            if not _valid_learned_term(t) or t.lower() in seen:
+                continue
+            seen.add(t.lower())
+            out.append(t)
+            if len(out) >= n:
+                break
+        return out
 
 
 STORE = HotwordStore(DB_PATH)
+
+
+def build_hotwords() -> list[str]:
+    """Priority: user custom terms -> built-in domain vocabulary -> learned valid terms (deduped)."""
+    if not HOTWORDS_ON:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for source in (load_custom_hotwords(), DOMAIN_HOTWORDS, STORE.top(120)):
+        for x in source:
+            t = _clean_term(x)
+            if not t or t.lower() in seen:
+                continue
+            seen.add(t.lower())
+            out.append(t)
+    return out
 
 
 def _make_client() -> dashscope.Client:
@@ -295,7 +405,7 @@ async def _handle(ws):
     loop = asyncio.get_running_loop()
     out: asyncio.Queue = asyncio.Queue()
     pcm_q: "queue.Queue[bytes | None]" = queue.Queue()
-    hotwords = STORE.top() if HOTWORDS_ON else []
+    hotwords = build_hotwords()
     threading.Thread(target=_run_recognition, args=(pcm_q, out, loop, hotwords), daemon=True).start()
 
     async def pump():

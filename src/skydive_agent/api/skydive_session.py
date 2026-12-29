@@ -1197,7 +1197,7 @@ class SkydiveAppSession:
                 )
             except Exception:
                 pass
-            await self.emit("interjection.classified", kind=dec.kind, text=text, confidence=dec.confidence)
+            await self.emit("interjection.classified", interjection_kind=dec.kind, text=text, confidence=dec.confidence)
             if dec.kind == FALSE_TRIGGER:
                 # Noise / acknowledgement while task is running: resume paused decode, never start a new task.
                 self.runtime.set_soft_pause(False)

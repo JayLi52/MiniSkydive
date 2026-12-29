@@ -1374,6 +1374,9 @@ class SkyDiveRuntime:
         post_action_stale_note = ""
         last_attached_frame: ScreenFrame | None = None
         recent_signatures: list[str] = []
+        last_reflect_plan = ""
+        plan_repeat_streak = 0
+        burst_confirmed_evidence = False
         consecutive_waits = 0
         no_progress_streak = 0
         last_gui_changed = False
@@ -2294,6 +2297,13 @@ class SkyDiveRuntime:
                         f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
                         "Abandon this failing sequence and choose a completely different strategy toward the main goal."
                     )
+                elif plan_repeat_streak >= 1:
+                    loop_note = (
+                        f"The previous reflection plan was re-issued verbatim {plan_repeat_streak + 1} times without any "
+                        "confirmed action effect (oscillating toggle / blind retry). Do NOT repeat that plan: inspect the "
+                        "fresh screenshot, verify the actual widget state, and either choose a different strategy or "
+                        "report the failure honestly via say + done. Never claim success without verified evidence."
+                    )
                 elif no_progress_hit:
                     loop_note = (
                         f"Fast executor performed {no_progress_streak} consecutive GUI steps with NO visible screen change "
@@ -2364,6 +2374,7 @@ class SkyDiveRuntime:
                         not self.cfg.agent.reflect_lightweight
                         or had_error
                         or loop_note
+                        or plan_repeat_streak >= 1
                         or fast_escalated
                         or fast_gave_up_noop
                         or repeated_same_action
@@ -2413,9 +2424,12 @@ class SkyDiveRuntime:
                         )
                     except Exception:
                         pass
+                    burst_confirmed_evidence = has_confirmed_gui_evidence(burst_action_results)
                     burst_action_results = []
                     burst_steps = 0
-                    recent_signatures.clear()
+                    # Keep action signatures across bursts within the turn: oscillation cycles that
+                    # span a reflect boundary (hover -> click -> say loops) must stay detectable.
+                    # The list is bounded to the last 8 signatures at append time.
                     consecutive_waits = 0
                     no_progress_streak = 0
                     from_reflect = True
@@ -2649,6 +2663,12 @@ class SkyDiveRuntime:
                 if not decision.should_continue:
                     final_status = "paused"
                     break
+                new_plan_norm = str(decision.next_action_plan or "").strip()
+                if new_plan_norm and new_plan_norm == last_reflect_plan and not burst_confirmed_evidence:
+                    plan_repeat_streak += 1
+                else:
+                    plan_repeat_streak = 0
+                last_reflect_plan = new_plan_norm
                 active_plan = decision.next_action_plan
                 self._active_plan = str(active_plan or "")
 

@@ -16,6 +16,7 @@
 "All Settings..." = "全部设置…";
 "Allow Mic" = "允许使用麦克风";
 "Allow desktop control (Drive mode)" = "允许控制桌面（操作模式）";
+"One-shot voice: press hotkey to talk, auto-mute after each command" = "按键单次说话：按快捷键开始收听，说完一句自动静音";
 "Android Phone (ADB)" = "Android 手机（ADB）";
 "Applying…" = "正在应用…";
 "Ask MiniSkydive, or just speak…" = "输入指令，或直接说话…";

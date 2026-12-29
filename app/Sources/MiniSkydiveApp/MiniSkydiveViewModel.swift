@@ -70,6 +70,16 @@ final class MiniSkydiveViewModel: ObservableObject {
             }
         }
     }
+    /// One-shot voice: press the voice hotkey to talk, auto-mute once the final transcript lands;
+    /// the agent keeps working on the task without picking up ambient noise.
+    @Published var voiceOneShot: Bool {
+        didSet {
+            defaults.set(voiceOneShot, forKey: "ms.voiceOneShot")
+            if voiceOneShot && liveEnabled {
+                setLive(false)
+            }
+        }
+    }
 
     // Vision LLM / Realtime API + ASR API config
     @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
@@ -153,6 +163,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
+        self.voiceOneShot = defaults.bool(forKey: "ms.voiceOneShot")
         self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
@@ -195,6 +206,9 @@ final class MiniSkydiveViewModel: ObservableObject {
             .store(in: &cancellables)
 
         wireHotkeys()
+        if voiceOneShot {
+            liveEnabled = false
+        }
         refreshPermissions()
     }
 
@@ -920,6 +934,10 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
                 LiveBubble(text: text, isTranscript: true, isFinal: final, usesScreenCaption: useCaption),
                 autoDismissAfter: final ? 5.0 : nil
             )
+            if final && self.voiceOneShot && self.liveEnabled {
+                // One-shot voice: command captured — mute the mic so ambient noise never re-triggers listening.
+                self.setLive(false)
+            }
         }
     }
 

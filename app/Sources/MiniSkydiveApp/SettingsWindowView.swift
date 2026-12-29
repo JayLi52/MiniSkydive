@@ -299,6 +299,7 @@ struct SettingsWindowView: View {
 
             Section("Behavior") {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
+                Toggle("One-shot voice: press hotkey to talk, auto-mute after each command", isOn: $vm.voiceOneShot)
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)

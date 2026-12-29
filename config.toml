@@ -18,7 +18,9 @@ api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 8192
-reflect_reasoning_effort = "high"
+# low: full-thinking reflect on errors/loops stays short (high caused 30-50s Planning stalls);
+# loop recovery is guarded structurally (cycle detection + plan-repeat guard), not by effort.
+reflect_reasoning_effort = "low"
 # P2 multi-model routing: cloud HTTP fallback when the primary WS endpoint is unreachable/fails.
 # The fallback key resolves SKYDIVE_FALLBACK_API_TOKEN or (for dashscope) DASHSCOPE_API_KEY.
 # cooldown_s: after a primary failure route directly to fallback for this many seconds (0 disables).

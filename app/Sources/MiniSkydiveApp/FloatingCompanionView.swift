@@ -812,7 +812,10 @@ private struct BarWaveform: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+        // Idle pause: a free-running animation timeline re-renders the bar (and its live
+        // material blur) at ~12fps forever, keeping WindowServer hot and the cursor laggy.
+        let active = speaking || level > 0.02
+        TimelineView(.animation(minimumInterval: 0.08, paused: !active)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             HStack(spacing: 2.2) {
                 ForEach(0..<4, id: \.self) { i in

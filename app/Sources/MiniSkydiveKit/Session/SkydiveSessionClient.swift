@@ -48,6 +48,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private var sessionStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var audioSeq: UInt32 = 0
     private var lastLevelReportTime: CFAbsoluteTime = 0
+    // Idle capture parking: a continuous SCK stream keeps WindowServer compositing the
+    // whole display (~15-20pp CPU, cursor lag) even at 4fps. Run the watch stream only
+    // while the agent is working; on-demand fresh frames still work while parked.
+    private var agentBusy = false
+    private var captureParked = false
+    private var idleParkTask: Task<Void, Never>?
 
     public init(wsURL: URL = URL(string: MiniSkydiveConstants.defaultBrainWSURL)!) {
         self.wsURL = wsURL
@@ -69,7 +75,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public func setIncludeOwnWindows(_ include: Bool) {
         guard includeOwnWindows != include else { return }
         includeOwnWindows = include
-        if !isStopped {
+        if !isStopped && !captureParked {
             Task { await screenCapture.start(includeOwnWindows: include) }
         }
     }
@@ -85,6 +91,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public func disconnect() {
         isStopped = true
+        agentBusy = false
+        idleParkTask?.cancel()
+        idleParkTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -419,6 +428,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         webSocket = nil
         receiveTask?.cancel()
         micCapture.stop()
+        agentBusy = false
+        idleParkTask?.cancel()
+        idleParkTask = nil
         Task { await screenCapture.stop() }
 
         reconnectAttempt += 1
@@ -496,8 +508,30 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func retryScreenCaptureIfNeeded() async {
-        guard !isStopped, !screenCapture.isCapturing else { return }
+        guard !isStopped, !captureParked, !screenCapture.isCapturing else { return }
         await screenCapture.start(includeOwnWindows: includeOwnWindows)
+    }
+
+    // MARK: - Idle Capture Parking
+
+    private func resumeCaptureForWork() {
+        agentBusy = true
+        captureParked = false
+        idleParkTask?.cancel()
+        idleParkTask = nil
+        guard !isStopped, !screenCapture.isCapturing else { return }
+        Task { await screenCapture.start(includeOwnWindows: includeOwnWindows) }
+    }
+
+    private func scheduleIdleCapturePark() {
+        idleParkTask?.cancel()
+        idleParkTask = Task { [weak self] in
+            // Grace window so quick follow-up tasks don't thrash the stream start/stop.
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled, !self.isStopped, !self.agentBusy else { return }
+            self.captureParked = true
+            await self.screenCapture.stop()
+        }
     }
 
     // MARK: - Protocol Encoding & Decoding
@@ -574,6 +608,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             sessionId = (d["session"] as? String) ?? ""
             notifyMain { $0.sessionDidChangeConnection(.connected, detail: d["provider"] as? String) }
             Task { await screenCapture.start(includeOwnWindows: includeOwnWindows) }
+            // Park shortly unless the brain reports work; its initial label update may
+            // already have arrived before this handler ran.
+            scheduleIdleCapturePark()
             if wantLive {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.isStopped, self.wantLive else { return }
@@ -595,6 +632,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 default: return .idle
                 }
             }()
+            if phase == .working || phase == .paused {
+                resumeCaptureForWork()
+            } else {
+                agentBusy = false
+                scheduleIdleCapturePark()
+            }
             notifyMain { $0.sessionDidUpdatePhase(phase, label: label, detail: detail) }
 
         case "live.state":
@@ -677,6 +720,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self else { return }
                 guard let (data, meta) = await self.screenCapture.captureFreshFrame() else {
                     self.sendJSON(type: "media.frame.result", data: ["request_id": requestId, "ok": false])
+                    if !self.agentBusy { await self.screenCapture.stop() }
                     return
                 }
                 let ts = max(0, CFAbsoluteTimeGetCurrent() - self.sessionStartTime)
@@ -695,6 +739,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                         "display_bounds": meta.displayBounds,
                     ])
                 }
+                // A fresh pull while parked restarts the watch stream; park it again when idle.
+                if !self.agentBusy { await self.screenCapture.stop() }
             }
 
         case "computer.commands":

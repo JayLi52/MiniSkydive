@@ -302,7 +302,9 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             cfg.width = outW
             cfg.height = outH
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 8)
+            // 4fps idle watch stream: 8fps kept WindowServer + capture CPU hot (cursor lag);
+            // task-time fresh frames use the separate 15fps one-shot capture below.
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 4)
             cfg.queueDepth = 3
             cfg.showsCursor = true
 

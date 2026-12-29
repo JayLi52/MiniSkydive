@@ -451,6 +451,7 @@ public final class OverlayController {
                     fontSize: fontSize,
                     ttlMs: effectiveTTL > 0 ? effectiveTTL : nil
                 )
+                canvasPanel?.orderFrontRegardless()
                 model.hasActiveInk = true
                 syncToolbarVisibility()
             }
@@ -489,6 +490,13 @@ public final class OverlayController {
         if model.hasActiveInk != active {
             model.hasActiveInk = active
             syncToolbarVisibility()
+        }
+        // Park the full-screen overlay panel while nothing is on it: an always-front
+        // transparent full-screen layer keeps WindowServer compositing (cursor lag).
+        // Every display path (draw mode, stroke, label, install) re-orders it front.
+        if !active && !model.drawModeActive && (inkCanvas?.isPaused ?? true)
+            && canvasPanel?.isVisible == true {
+            canvasPanel?.orderOut(nil)
         }
     }
 

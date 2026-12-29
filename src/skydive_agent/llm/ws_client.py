@@ -65,6 +65,11 @@ class WsDualModeLLM:
         self._primary_down_until: float = 0.0
         self.last_route: str = "primary"
         self.last_fallback_reason: str | None = None
+        # P2 adaptive load routing: recent primary fast TTFT samples drive a short fallback window
+        self._load_until: float = 0.0
+        self._load_active: bool = False
+        self._slow_streak: int = 0
+        self._last_fast_ttft_ms: float | None = None
 
     def for_session(self, session_id: str) -> "WsDualModeLLM":
         self.session_id = session_id
@@ -112,17 +117,69 @@ class WsDualModeLLM:
             print(f"[WS FALLBACK] configured cloud fallback -> {fb_url} ({fb_cfg.model})", flush=True)
         return self._fallback
 
-    def _should_use_fallback_direct(self) -> bool:
+    def _adaptive_settings(self) -> tuple[bool, float, int, float]:
+        enabled = bool(getattr(self.cfg, "adaptive_routing", True))
+        threshold = float(getattr(self.cfg, "adaptive_fast_ttft_ms", 2500.0) or 0.0)
+        streak = max(1, int(getattr(self.cfg, "adaptive_slow_streak", 2) or 1))
+        cooldown = max(0.0, float(getattr(self.cfg, "adaptive_cooldown_s", 20.0) or 0.0))
+        return enabled, threshold, streak, cooldown
+
+    def _adaptive_enabled(self) -> bool:
+        enabled, threshold, _streak, cooldown = self._adaptive_settings()
+        return enabled and threshold > 0 and cooldown > 0
+
+    def _direct_fallback_reason(self) -> str | None:
         if not self._fallback_ready():
-            return False
-        if time.monotonic() < self._primary_down_until:
-            return True
-        return False
+            return None
+        now = time.monotonic()
+        if now < self._primary_down_until:
+            return "primary_down_cooldown"
+        if self._adaptive_enabled() and now < self._load_until:
+            return "primary_overloaded"
+        return None
+
+    def _should_use_fallback_direct(self) -> bool:
+        return self._direct_fallback_reason() is not None
+
+    def _note_primary_latency(self, call: str, ttft_ms: float | None) -> None:
+        """Track primary latency samples to dynamically switch models under real-time load."""
+        now = time.monotonic()
+        if self._load_active and now >= self._load_until:
+            self._load_active = False
+            self._load_until = 0.0
+            self._slow_streak = 0
+            perf.perf_event("llm.route.recover", call=call, transport=self._transport_name)
+            print("[WS ROUTE] primary recovered after load cooldown; routing back to primary", flush=True)
+        if not self._adaptive_enabled() or ttft_ms is None:
+            return
+        _enabled, threshold, need_streak, cooldown = self._adaptive_settings()
+        self._last_fast_ttft_ms = round(float(ttft_ms), 1)
+        if float(ttft_ms) >= threshold:
+            self._slow_streak += 1
+            if self._slow_streak >= need_streak and now >= self._load_until:
+                self._load_until = now + cooldown
+                self._load_active = True
+                self._slow_streak = 0
+                fb_model = (self._fallback.cfg.model if self._fallback is not None
+                            else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
+                perf.perf_event(
+                    "llm.route.load", call=call, transport=self._transport_name,
+                    ttft_ms=self._last_fast_ttft_ms, threshold_ms=threshold,
+                    streak=need_streak, cooldown_s=cooldown, to_model=fb_model,
+                )
+                print(
+                    f"[WS ROUTE] primary slow ({self._last_fast_ttft_ms}ms >= {threshold}ms x{need_streak}); "
+                    f"routing to {fb_model} for {cooldown:.0f}s",
+                    flush=True,
+                )
+        else:
+            self._slow_streak = 0
 
     def _mark_primary_failure(self, call: str, exc: BaseException, *, yielded: bool = False) -> None:
         cooldown = float(getattr(self.cfg, "fallback_cooldown_s", 30.0) or 0.0)
         if cooldown > 0:
             self._primary_down_until = time.monotonic() + cooldown
+        self._slow_streak = 0
         reason = f"{type(exc).__name__}: {str(exc)[:120]}"
         self.last_route = "fallback"
         self.last_fallback_reason = reason
@@ -853,14 +910,15 @@ class WsDualModeLLM:
         """Route to primary WS, falling back to the configured cloud HTTP model on failure."""
         self.last_route = "primary"
         self.last_fallback_reason = None
-        if self._should_use_fallback_direct():
+        direct_reason = self._direct_fallback_reason()
+        if direct_reason:
             self.last_route = "fallback"
-            self.last_fallback_reason = "primary_down_cooldown"
+            self.last_fallback_reason = direct_reason
             fb_model = (self._fallback.cfg.model if self._fallback is not None
                         else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
             perf.perf_event("llm.fallback", call="fast", from_transport=self._transport_name, to="http",
-                            model=fb_model, reason="primary_down_cooldown", direct=True)
-            async for chunk in self._stream_fallback_fast(messages, "primary_down_cooldown"):
+                            model=fb_model, reason=direct_reason, direct=True)
+            async for chunk in self._stream_fallback_fast(messages, direct_reason):
                 yield chunk
             return
         yielded = False
@@ -870,6 +928,7 @@ class WsDualModeLLM:
                 yielded = True
                 yield chunk
             self._primary_down_until = 0.0
+            self._note_primary_latency("fast", self.last_ttft_ms)
         except (asyncio.CancelledError, LLMRequestCancelled):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1007,17 +1066,19 @@ class WsDualModeLLM:
         """Route reflect to primary WS, falling back to the configured cloud HTTP model on failure."""
         self.last_route = "primary"
         self.last_fallback_reason = None
-        if self._should_use_fallback_direct():
+        direct_reason = self._direct_fallback_reason()
+        if direct_reason:
             self.last_route = "fallback"
-            self.last_fallback_reason = "primary_down_cooldown"
+            self.last_fallback_reason = direct_reason
             fb_model = (self._fallback.cfg.model if self._fallback is not None
                         else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
             perf.perf_event("llm.fallback", call="reflect", from_transport=self._transport_name, to="http",
-                            model=fb_model, reason="primary_down_cooldown", direct=True, lightweight=bool(lightweight))
-            return await self._reflect_fallback(messages, lightweight, "primary_down_cooldown")
+                            model=fb_model, reason=direct_reason, direct=True, lightweight=bool(lightweight))
+            return await self._reflect_fallback(messages, lightweight, direct_reason)
         try:
             res = await self._reflect_primary(messages, lightweight=lightweight)
             self._primary_down_until = 0.0
+            self._note_primary_latency("reflect", None)
             return res
         except (asyncio.CancelledError, LLMRequestCancelled):
             raise
@@ -1033,8 +1094,10 @@ class WsDualModeLLM:
 
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
         """Warm the conversation-cache prefix with a max_tokens=1 request over the same WS."""
-        if self._should_use_fallback_direct():
+        direct_reason = self._direct_fallback_reason()
+        if direct_reason:
             self.last_route = "fallback"
+            self.last_fallback_reason = direct_reason
             return 0.0
         t0 = time.perf_counter()
         try:

@@ -25,6 +25,14 @@ reflect_reasoning_effort = "high"
 fallback_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 fallback_model = "qwen4-max"
 fallback_cooldown_s = 30.0
+# P2 load-aware dynamic model selection: after adaptive_slow_streak consecutive primary fast
+# TTFT samples >= adaptive_fast_ttft_ms, route to fallback for adaptive_cooldown_s then auto-recover.
+# Env overrides: SKYDIVE_ADAPTIVE_ROUTING / SKYDIVE_ADAPTIVE_FAST_TTFT_MS / SKYDIVE_ADAPTIVE_SLOW_STREAK /
+# SKYDIVE_ADAPTIVE_COOLDOWN_S.
+adaptive_routing = true
+adaptive_fast_ttft_ms = 2500.0
+adaptive_slow_streak = 2
+adaptive_cooldown_s = 20.0
 # Sampling temperatures for OpenAI-compatible HTTP VLMs. Set to -1 to omit `temperature` from requests
 # (for models that require a fixed temperature). Temperature-related HTTP 400s also auto-omit and retry once.
 # action_temperature = 0.1

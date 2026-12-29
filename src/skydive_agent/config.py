@@ -67,6 +67,10 @@ class LLMConfig:
     fallback_model: str = ""
     fallback_api_key_value: str = ""
     fallback_cooldown_s: float = 30.0  # after a primary WS failure, route directly to fallback for this many seconds (0 disables)
+    adaptive_routing: bool = True  # P2: route to cloud fallback briefly when primary TTFT is persistently slow (real-time load signal)
+    adaptive_fast_ttft_ms: float = 2500.0  # primary fast TTFT threshold that marks a sample as overloaded
+    adaptive_slow_streak: int = 2  # consecutive slow fast TTFT samples before switching to fallback
+    adaptive_cooldown_s: float = 20.0  # stay on fallback for this many seconds after a load-triggered switch
     timeout_s: float = 60.0
     action_max_tokens: int = 768
     reflect_max_tokens: int = 6144
@@ -353,6 +357,23 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if v := os.environ.get("SKYDIVE_FALLBACK_COOLDOWN_S"):
         try:
             cfg.llm.fallback_cooldown_s = float(v)
+        except ValueError:
+            pass
+    if (raw_ar := os.environ.get("SKYDIVE_ADAPTIVE_ROUTING")) is not None and raw_ar.strip():
+        cfg.llm.adaptive_routing = raw_ar.strip().lower() not in ("0", "false", "off", "no")
+    if v := os.environ.get("SKYDIVE_ADAPTIVE_FAST_TTFT_MS"):
+        try:
+            cfg.llm.adaptive_fast_ttft_ms = float(v)
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_ADAPTIVE_SLOW_STREAK"):
+        try:
+            cfg.llm.adaptive_slow_streak = max(1, int(v))
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_ADAPTIVE_COOLDOWN_S"):
+        try:
+            cfg.llm.adaptive_cooldown_s = max(0.0, float(v))
         except ValueError:
             pass
     for env_key, attr in (("SKYDIVE_ACTION_TEMPERATURE", "action_temperature"), ("SKYDIVE_REFLECT_TEMPERATURE", "reflect_temperature")):

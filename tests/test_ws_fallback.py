@@ -233,3 +233,135 @@ def test_parse_reflection_null_plan_is_normalized():
     from skydive_agent.agent.reflector import parse_reflection_json
     d = parse_reflection_json('{"task_completed": true, "should_continue": false, "next_action_plan": null}')
     assert d.task_completed is True and d.should_continue is False and d.next_action_plan == ""
+
+
+class _SlowWS(_FakeWS):
+    """Fake WS that delivers `gen` frames after a small delay so primary TTFT is measurable."""
+
+    def __init__(self, frames_by_type=None, delay_s: float = 0.004):
+        super().__init__(frames_by_type)
+        self.delay_s = delay_s
+
+    async def send(self, data):
+        msg = json.loads(data)
+        self.sent.append(msg)
+        rid = msg.get("rid")
+        frames = self.frames_by_type.get(msg.get("type"), [])
+        if not frames:
+            return
+
+        async def _emit():
+            await asyncio.sleep(self.delay_s)
+            for fr in frames:
+                f = {**fr, "rid": rid} if rid is not None else fr
+                await self.push(f)
+
+        asyncio.create_task(_emit())
+
+
+def test_adaptive_load_routing_switches_to_fallback_and_recovers(monkeypatch):
+    connect_calls = {"n": 0}
+    ws_holder = {"ws": None}
+
+    async def fake_connect(url, **kwargs):
+        connect_calls["n"] += 1
+        if ws_holder["ws"] is None:
+            ws_holder["ws"] = _SlowWS({"gen": [
+                {"type": "token", "kind": "content", "text": "click 1 2\n"},
+                {"type": "done", "finish": "stop", "usage": {"prompt_tokens": 5, "completion_tokens": 1}},
+            ]}, delay_s=0.004)
+        return ws_holder["ws"]
+
+    fb_calls = {"n": 0}
+
+    async def fake_fb_stream(self, messages):
+        fb_calls["n"] += 1
+        self.last_usage = {"prompt_tokens": 3, "completion_tokens": 1}
+        self.last_ttft_ms = 10.0
+        yield "fallback\n"
+
+    from skydive_agent.llm import ws_client as ws_mod
+
+    events = []
+    monkeypatch.setattr(ws_mod.perf, "perf_event", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr("skydive_agent.llm.ws_client.websockets.connect", fake_connect)
+    monkeypatch.setattr("skydive_agent.llm.client.UnifiedDualModeLLM.stream_fast_action", fake_fb_stream)
+
+    async def run():
+        llm = WsDualModeLLM(
+            _fb_cfg(adaptive_routing=True, adaptive_fast_ttft_ms=1.0,
+                    adaptive_slow_streak=2, adaptive_cooldown_s=0.15),
+            session_id="s-load",
+        )
+        r1 = [c async for c in llm.stream_fast_action([{"role": "user", "content": "a"}])]
+        route1 = llm.last_route
+        r2 = [c async for c in llm.stream_fast_action([{"role": "user", "content": "b"}])]
+        route2 = llm.last_route
+        load_until = llm._load_until
+        r3 = [c async for c in llm.stream_fast_action([{"role": "user", "content": "c"}])]
+        route3, reason3 = llm.last_route, llm.last_fallback_reason
+        await asyncio.sleep(0.22)
+        r4 = [c async for c in llm.stream_fast_action([{"role": "user", "content": "d"}])]
+        route4, reason4 = llm.last_route, llm.last_fallback_reason
+        await llm.aclose()
+        return r1, route1, r2, route2, load_until, r3, route3, reason3, r4, route4, reason4
+
+    (r1, route1, r2, route2, load_until, r3, route3, reason3,
+     r4, route4, reason4) = asyncio.run(run())
+    assert r1 == ["click 1 2\n"] and r2 == ["click 1 2\n"]
+    assert route1 == "primary" and route2 == "primary" and load_until > 0
+    assert r3 == ["fallback\n"] and route3 == "fallback" and reason3 == "primary_overloaded"
+    assert fb_calls["n"] == 1 and connect_calls["n"] == 1
+    assert r4 == ["click 1 2\n"] and route4 == "primary" and reason4 is None
+    kinds = [k for k, _ in events]
+    assert "llm.route.load" in kinds and "llm.route.recover" in kinds
+    load_ev = next(kw for k, kw in events if k == "llm.route.load")
+    assert load_ev["threshold_ms"] == 1.0 and load_ev["streak"] == 2 and load_ev["cooldown_s"] == 0.15
+
+
+def test_adaptive_routing_disabled_keeps_primary(monkeypatch):
+    async def fake_connect(url, **kwargs):
+        return _SlowWS({"gen": [
+            {"type": "token", "kind": "content", "text": "click 1 2\n"},
+            {"type": "done", "finish": "stop", "usage": {"prompt_tokens": 5, "completion_tokens": 1}},
+        ]}, delay_s=0.004)
+
+    fb_calls = {"n": 0}
+
+    async def fake_fb_stream(self, messages):
+        fb_calls["n"] += 1
+        yield "fallback\n"
+
+    monkeypatch.setattr("skydive_agent.llm.ws_client.websockets.connect", fake_connect)
+    monkeypatch.setattr("skydive_agent.llm.client.UnifiedDualModeLLM.stream_fast_action", fake_fb_stream)
+
+    async def run():
+        llm = WsDualModeLLM(
+            _fb_cfg(adaptive_routing=False, adaptive_fast_ttft_ms=1.0,
+                    adaptive_slow_streak=1, adaptive_cooldown_s=0.2),
+            session_id="s-load-off",
+        )
+        for _ in range(3):
+            chunks = [c async for c in llm.stream_fast_action([{"role": "user", "content": "x"}])]
+            assert chunks == ["click 1 2\n"]
+        route = llm.last_route
+        load_until = llm._load_until
+        await llm.aclose()
+        return route, load_until
+
+    route, load_until = asyncio.run(run())
+    assert route == "primary" and load_until == 0.0 and fb_calls["n"] == 0
+
+
+def test_adaptive_routing_env_overrides(monkeypatch):
+    from skydive_agent.config import load_config
+
+    monkeypatch.setenv("SKYDIVE_ADAPTIVE_ROUTING", "0")
+    monkeypatch.setenv("SKYDIVE_ADAPTIVE_FAST_TTFT_MS", "1800")
+    monkeypatch.setenv("SKYDIVE_ADAPTIVE_SLOW_STREAK", "3")
+    monkeypatch.setenv("SKYDIVE_ADAPTIVE_COOLDOWN_S", "12.5")
+    cfg = load_config(None)
+    assert cfg.llm.adaptive_routing is False
+    assert cfg.llm.adaptive_fast_ttft_ms == 1800.0
+    assert cfg.llm.adaptive_slow_streak == 3
+    assert cfg.llm.adaptive_cooldown_s == 12.5

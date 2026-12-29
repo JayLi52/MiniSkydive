@@ -534,7 +534,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 mime_type=str(body.get("mime_type", "image/jpeg")),
                 label="inline_input",
             )
-        result = await target.submit_text(text, source="text", wait=wait)
+        result = await target.route_utterance(text, source="text", wait=wait)
         if isinstance(result, dict):
             result.setdefault("session_id", target.session_id)
         return JSONResponse(result)

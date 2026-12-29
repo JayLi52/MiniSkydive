@@ -39,6 +39,16 @@ from ..actions.executor import (
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..actions.intent import predict_intent
+from ..actions.safety_policy import classify_action
+from ..actions.interjections import (
+    CANCEL,
+    CORRECTION,
+    FALSE_TRIGGER,
+    NEW_TASK,
+    SUPPLEMENT,
+    build_continuation_note,
+    classify_interjection,
+)
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -340,6 +350,46 @@ class _SkydiveWireExecutor:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
+        # Phase 1: truthful tiered safety decision (replaces hard-coded `allow`).
+        # Normal desktop actions are `allow` (no extra latency); sensitive typing is `confirm`.
+        decision = classify_action(cmd)
+        if decision.outcome != "allow":
+            cmd_id = self._session.next_cmd_id()
+            await self._session.emit("computer.safety.started", cmd_id=cmd_id)
+            await self._session.emit(
+                "computer.safety.finished",
+                cmd_id=cmd_id,
+                outcome=decision.outcome,
+                risk=decision.risk,
+                risk_level=decision.risk_level,
+                action_class=decision.action_class,
+                reason=decision.reason,
+            )
+            try:
+                perf.perf_event(
+                    "safety.action",
+                    verb=verb,
+                    outcome=decision.outcome,
+                    risk=decision.risk,
+                    action_class=decision.action_class,
+                    reason=decision.reason,
+                )
+                self._session.runtime.trajectory.record(
+                    "safety",
+                    verb=verb,
+                    raw=cmd.raw[:200],
+                    **decision.to_dict(),
+                )
+            except Exception:
+                pass
+            return ActionResult(
+                command=cmd,
+                ok=False,
+                error=f"{decision.outcome}: {decision.reason}",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                evidence={"safety": decision.to_dict()},
+            )
+
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
 
@@ -463,10 +513,23 @@ class _SkydiveWireExecutor:
         await self._session.emit(
             "computer.safety.finished",
             cmd_id=cmd_id,
-            outcome="allow",
-            risk=0.05,
-            reason="skydive-agent fast action",
+            outcome=decision.outcome,
+            risk=decision.risk,
+            risk_level=decision.risk_level,
+            action_class=decision.action_class,
+            reason=decision.reason,
         )
+        try:
+            perf.perf_event(
+                "safety.action",
+                verb=verb,
+                outcome=decision.outcome,
+                risk=decision.risk,
+                action_class=decision.action_class,
+                reason=decision.reason,
+            )
+        except Exception:
+            pass
         await self._session.set_label("Working", detail="Action")
 
         item: dict[str, Any] = {
@@ -1104,7 +1167,57 @@ class SkydiveAppSession:
         except Exception:
             pass
 
-    async def _start_task(self, text: str, *, source: str) -> None:
+    async def _route_user_utterance(self, text: str, *, source: str) -> None:
+        """Classify a mid-task utterance (supplement / correction / cancel / false trigger / new task)."""
+        cfg = self.runtime.cfg.agent
+        active_task = self.runtime._active_task
+        active = self.runtime._state != "idle" or (active_task is not None and not active_task.done())
+        if active and bool(getattr(cfg, "interjection_enabled", True)):
+            dec = classify_interjection(
+                text,
+                active_goal=str(self.runtime._current_goal or ""),
+                active=True,
+            )
+            perf.perf_event(
+                "interjection.classified",
+                interjection_kind=dec.kind,
+                confidence=dec.confidence,
+                reason=dec.reason,
+                source=source,
+                chars=len(text),
+            )
+            try:
+                self.runtime.trajectory.record(
+                    "interjection.classified",
+                    interjection_kind=dec.kind,
+                    confidence=dec.confidence,
+                    reason=dec.reason,
+                    source=source,
+                    text=text[:200],
+                )
+            except Exception:
+                pass
+            await self.emit("interjection.classified", kind=dec.kind, text=text, confidence=dec.confidence)
+            if dec.kind == FALSE_TRIGGER:
+                # Noise / acknowledgement while task is running: resume paused decode, never start a new task.
+                self.runtime.set_soft_pause(False)
+                self.runtime.resume_after_false_trigger("interjection_false_trigger")
+                await self.set_label("Listening" if self.live_on else "Idle")
+                return
+            if dec.kind == CANCEL:
+                await self.interrupt_tts("user_cancel")
+                await self.runtime.stop_current(reason="user_cancel")
+                await self._close_active_tasks("stopped", outcome="cancelled", reason="user_cancel")
+                await self.set_label("Listening" if self.live_on else "Idle")
+                return
+            if dec.kind in (SUPPLEMENT, CORRECTION):
+                # Preserve progress + context: route through runtime.interject_active().
+                await self._start_task(text, source=source, interjection_kind=dec.kind)
+                return
+            # NEW_TASK falls through to the normal new-task path.
+        await self._start_task(text, source=source)
+
+    async def _start_task(self, text: str, *, source: str, interjection_kind: str | None = None) -> None:
         goal = text.strip()
         if not goal:
             return
@@ -1127,10 +1240,17 @@ class SkydiveAppSession:
                 pass
         if source != "voice":
             self._pending_asr_elapsed_ms = None
+        is_interjection = interjection_kind in (SUPPLEMENT, CORRECTION)
         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
-        if not self.runtime.is_idle:
+        # For supplement/correction, runtime.interject_active() stops the old turn itself (without the
+        # USER STOPPED TASK notice) and carries the previous goal/plan/task-memory into the new turn.
+        if not is_interjection and not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
-        await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
+        await self._close_active_tasks(
+            "stopped",
+            outcome="interjected" if is_interjection else "superseded",
+            reason=("interjection_superseded" if is_interjection else "superseded_by_new_input"),
+        )
         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
@@ -1159,10 +1279,15 @@ class SkydiveAppSession:
         tid = str(self._task_serial)
         self._active_task_id = tid
         rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        if is_interjection:
+            rec["interjection"] = interjection_kind
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        if is_interjection:
+            await self.runtime.interject_active(goal, str(interjection_kind), source=source, wait=False)
+        else:
+            await self.runtime.submit_text(goal, source=source, wait=False)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1332,7 +1457,7 @@ class SkydiveAppSession:
             self._pending_asr_elapsed_ms = float(elapsed_ms)
             await self.emit("live.transcript", role="user", text=transcript, final=True)
             if cancel_gen == self._speech_cancel_gen:
-                await self._start_task(transcript, source="voice")
+                await self._route_user_utterance(transcript, source="voice")
         else:
             if transcript:
                 print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
@@ -1694,7 +1819,7 @@ class SkydiveAppSession:
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
-                await self._start_task(text, source="text")
+                await self._route_user_utterance(text, source="text")
             return
 
         if etype == "input.audio.end":

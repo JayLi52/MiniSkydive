@@ -51,6 +51,22 @@ class ActionCommand:
     emitted_at: float = field(default_factory=time.time)
 
 
+# Effect states produced by the post-action verification layer.
+# `dispatched` is the executor-level default BEFORE any observation is available;
+# `visible_change` only means the screenshot changed (indirect, never sufficient for success);
+# `confirmed` means deterministic read-back evidence (Accessibility value/focus/app state or local state);
+# `unverifiable` means dispatched OK but no read-back and no visible change;
+# `error` means the executor reported failure.
+EFFECT_DISPATCHED = "dispatched"
+EFFECT_VISIBLE_CHANGE = "visible_change"
+EFFECT_CONFIRMED = "confirmed"
+EFFECT_UNVERIFIABLE = "unverifiable"
+EFFECT_ERROR = "error"
+EFFECT_STATES = frozenset({
+    EFFECT_DISPATCHED, EFFECT_VISIBLE_CHANGE, EFFECT_CONFIRMED, EFFECT_UNVERIFIABLE, EFFECT_ERROR,
+})
+
+
 @dataclass(frozen=True)
 class ActionResult:
     command: ActionCommand
@@ -59,9 +75,11 @@ class ActionResult:
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
+    effect: str = EFFECT_DISPATCHED
+    evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "raw": self.command.raw,
             "verb": self.command.verb,
             "args": self.command.args,
@@ -70,7 +88,11 @@ class ActionResult:
             "elapsed_ms": round(self.elapsed_ms, 2),
             "simulated": self.simulated,
             "ts": format_ts(self.finished_at),
+            "effect": self.effect,
         }
+        if self.evidence:
+            out["evidence"] = self.evidence
+        return out
 
 
 class ReflectionDecision(BaseModel):

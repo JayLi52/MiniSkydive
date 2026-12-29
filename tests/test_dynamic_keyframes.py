@@ -110,7 +110,7 @@ def test_runtime_skips_unchanged_post_action_screenshots(tmp_path):
         return ScreenFrame(jpeg_bytes=same, width=320, height=180, seq=seq, ts=time.time() + 10.0)
 
     async def run():
-        llm = _ScriptedLLM(["click 1 1\n", "click 2 2\n", 'done "ok"\n'])
+        llm = _ScriptedLLM(['type "a"\n', 'type "b"\n', 'done "ok"\n'])
         rt = _mk_runtime(tmp_path / "skip", llm, frame_provider=provider, dynamic=True)
         res = await rt.submit_text("click things", wait=True)
         return res, llm
@@ -136,7 +136,7 @@ def test_runtime_attaches_changed_keyframes(tmp_path):
         return ScreenFrame(jpeg_bytes=_jpeg(color), width=320, height=180, seq=seq, ts=time.time() + 10.0)
 
     async def run():
-        llm = _ScriptedLLM(["click 1 1\n", "click 2 2\n", 'done "ok"\n'])
+        llm = _ScriptedLLM(['type "a"\n', 'type "b"\n', 'done "ok"\n'])
         rt = _mk_runtime(tmp_path / "changed", llm, frame_provider=provider, dynamic=True)
         res = await rt.submit_text("click things", wait=True)
         return res, llm
@@ -155,7 +155,7 @@ def test_runtime_dynamic_keyframes_can_be_disabled(tmp_path):
         return ScreenFrame(jpeg_bytes=same, width=320, height=180, seq=seq, ts=time.time() + 10.0)
 
     async def run():
-        llm = _ScriptedLLM(["click 1 1\n", "click 2 2\n", 'done "ok"\n'])
+        llm = _ScriptedLLM(['type "a"\n', 'type "b"\n', 'done "ok"\n'])
         rt = _mk_runtime(tmp_path / "off", llm, frame_provider=provider, dynamic=False)
         res = await rt.submit_text("click things", wait=True)
         return res, llm

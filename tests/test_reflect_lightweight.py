@@ -162,8 +162,31 @@ def _changed_provider(color=(220, 200, 40)):
     return provider
 
 
-def test_runtime_fast_accept_skips_llm_reflect_after_visible_ok_action(tmp_path):
+def _fake_ax_snapshot_factory(monkeypatch, *, changing: bool = True):
+    """Patch ax_probe.focus_snapshot to simulate a confirmed (or unchanging) focus read-back."""
+    from skydive_agent.actions import ax_probe
+
+    state = {"n": 0}
+
+    def _snap():
+        state["n"] += 1
+        label = f"Win|AXButton|state-{state['n']}" if changing else "Win|AXButton|state-0"
+        return {
+            "ok": True,
+            "app": {"pid": 1, "name": "Test", "bundle_id": "test"},
+            "window_title": "Win",
+            "focus_label": label,
+            "element": {"role": "AXButton", "subrole": None, "title": None, "description": None,
+                        "value": None, "placeholder": None, "secure": False, "enabled": True, "value_len": None},
+            "elapsed_ms": 0.1,
+        }
+
+    monkeypatch.setattr(ax_probe, "focus_snapshot", _snap)
+
+
+def test_runtime_fast_accept_skips_llm_reflect_after_visible_ok_action(tmp_path, monkeypatch):
     completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    _fake_ax_snapshot_factory(monkeypatch, changing=True)
 
     async def run():
         llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], completed_json)
@@ -175,6 +198,24 @@ def test_runtime_fast_accept_skips_llm_reflect_after_visible_ok_action(tmp_path)
     assert res["status"] == "completed"
     assert llm.light_calls == 0 and llm.full_calls == 0
     assert res["steps"][0]["reflection"] is None
+
+
+def test_runtime_fast_accept_rejects_visible_change_without_confirmed_evidence(tmp_path, monkeypatch):
+    """Phase 1: visible screen change alone must NEVER skip the LLM reflect (requires confirmed)."""
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    _fake_ax_snapshot_factory(monkeypatch, changing=False)
+
+    async def run():
+        llm = _AgentLLM(["click 1 1\n", 'done "ok"\n'], completed_json)
+        rt = _mk_runtime(tmp_path, llm, reflect_fast_accept=True, frame_provider=_changed_provider())
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run())
+    assert res["status"] == "completed"
+    assert llm.light_calls == 1 and llm.full_calls == 0
+    step_actions = res["steps"][0]["actions"]
+    assert any(a.get("effect") in ("visible_change", "unverifiable") for a in step_actions)
 
 
 def test_runtime_fast_accept_requires_visible_screen_change(tmp_path):
@@ -225,8 +266,9 @@ def test_runtime_fast_accept_disabled_or_failed_action_keeps_reflect(tmp_path):
     assert res2["status"] == "paused" and llm2.full_calls == 1 and llm2.light_calls == 0
 
 
-def test_runtime_fast_accept_works_for_multistep_click_then_done(tmp_path):
+def test_runtime_fast_accept_works_for_multistep_click_then_done(tmp_path, monkeypatch):
     completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    _fake_ax_snapshot_factory(monkeypatch, changing=True)
 
     class _TwoTurnLLM(_AgentLLM):
         def __init__(self):

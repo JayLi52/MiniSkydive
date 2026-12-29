@@ -91,8 +91,23 @@ class PostActionReflector:
         frame_warning: str = "",
         lightweight: bool = False,
     ) -> ReflectionReport:
+        def _effect_snippet(r: ActionResult) -> str:
+            ev = r.evidence or {}
+            bits = []
+            if ev.get("visual_diff") is not None:
+                bits.append(f"diff={ev.get('visual_diff')}")
+            if ev.get("readback"):
+                bits.append(f"readback={ev.get('readback')}")
+            if ev.get("reason"):
+                bits.append(f"reason={ev.get('reason')}")
+            if ev.get("fresh") is False:
+                bits.append("stale_frame")
+            return (" " + ", ".join(str(b) for b in bits)) if bits else ""
+
         executed = "\n".join(
-            f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
+            f"- [{format_ts(r.finished_at)}] {r.command.raw} -> "
+            f"{'ok' if r.ok else 'error: ' + (r.error or 'unknown')} "
+            f"[effect={r.effect}{_effect_snippet(r)}]"
             for r in action_results
         ) or "- (no commands executed)"
 
@@ -137,6 +152,10 @@ class PostActionReflector:
             f"{bounds_note}"
             f"{loop_block}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
+            "Each action carries an `[effect=...]` tag: `confirmed` means deterministic read-back evidence (AX value/focus/app running or local state); "
+            "`visible_change` only means the screenshot changed (indirect, NOT proof the action had the intended effect); "
+            "`unverifiable` means no visible change and no read-back (the click/type/scroll may have failed or hit the wrong target). "
+            "NEVER set task_completed=true based on `visible_change` alone when the goal requires a specific external result — check the screenshot content or request another step. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             f"Otherwise write a clear ordered milestone plan in next_action_plan (with {plan_coords} for the immediate next step). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."

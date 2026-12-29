@@ -15,7 +15,27 @@ from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageDraw
 
-from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
+from ..actions import ax_probe
+from ..actions.effects import (
+    EFFECT_CONFIRMED,
+    EFFECT_VISIBLE_CHANGE,
+    LOCAL_CONFIRMED_VERBS,
+    NON_ACTION_VERBS,
+    assess_step_results,
+    has_confirmed_gui_evidence,
+    normalize_action_signature,
+    step_signature,
+)
+from ..actions.interjections import (
+    CANCEL as INTERJECT_CANCEL,
+    CORRECTION as INTERJECT_CORRECTION,
+    FALSE_TRIGGER as INTERJECT_FALSE_TRIGGER,
+    SUPPLEMENT as INTERJECT_SUPPLEMENT,
+    build_continuation_note,
+    classify_interjection,
+)
+from ..actions.safety_policy import classify_bash_command
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -38,6 +58,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..context.task_memory import TaskMemoryStore
 from ..llm.client import DualModeLLM, LLMRequestCancelled, UnifiedDualModeLLM
 from .. import telemetry as perf
+from ..trajectory import TrajectoryRecorder
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
@@ -94,6 +115,10 @@ class SkyDiveRuntime:
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.task_memory = TaskMemoryStore(self.history.session_dir / "task_memory.json")
+        self.trajectory = TrajectoryRecorder(
+            self.history.session_dir / "trajectory.jsonl",
+            enabled=bool(getattr(self.cfg.agent, "trajectory_enabled", True)),
+        )
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space), self.cfg.context)
         self.memory.set_task_memory_digest_provider(lambda: self.task_memory.digest(max_chars=700))
         self.reflector = PostActionReflector(self.llm)
@@ -151,6 +176,7 @@ class SkyDiveRuntime:
         self._barge_resume_ev: asyncio.Event | None = None
         self._barge_epoch: int = 0
         self._turn_ctx: dict[str, Any] = {}
+        self._active_plan: str = ""
 
     @property
     def session_id(self) -> str:
@@ -353,6 +379,7 @@ class SkyDiveRuntime:
             "context": self.memory.stats(),
             "task_memory": self.task_memory.stats(),
             "speculative": dict(self._partial_stats),
+            "trajectory": self.trajectory.stats(),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
 
@@ -747,6 +774,7 @@ class SkyDiveRuntime:
         *,
         source: str = "text",
         wait: bool = True,
+        context_note: str = "",
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
@@ -776,10 +804,107 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+        self._active_task = asyncio.create_task(
+            self._run_goal(goal, source=source, context_note=context_note)
+        )
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
+
+    async def interject_active(
+        self,
+        text: str,
+        kind: str,
+        *,
+        source: str = "voice",
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Mid-task supplement/correction: cancel the current turn but preserve its progress and context.
+
+        Unlike `stop_current('superseded_by_new_input')` this does NOT write the `USER STOPPED TASK`
+        notice; instead the next turn is primed with the previous goal/plan/task-memory digest so the
+        model continues from the current screen instead of restarting from scratch.
+        """
+        goal = (text or "").strip()
+        if not goal:
+            raise ValueError("empty interjection text")
+        prev_goal = str(self._current_goal or "")
+        if not prev_goal:
+            try:
+                active_task = self.task_memory.active_task()
+                if isinstance(active_task, dict):
+                    prev_goal = str(active_task.get("goal") or "")
+            except Exception:
+                prev_goal = ""
+        prev_plan = str(self._active_plan or "")
+        if not prev_plan and self._last_reflection is not None:
+            prev_plan = str(getattr(self._last_reflection, "next_action_plan", "") or "")
+        try:
+            digest = self.task_memory.digest(max_chars=500)
+        except Exception:
+            digest = ""
+        note = build_continuation_note(kind, prev_goal=prev_goal, prev_plan=prev_plan, digest=digest, text=goal)
+        perf.perf_event(
+            "interjection.apply",
+            interjection_kind=kind,
+            source=source,
+            prev_goal_chars=len(prev_goal),
+            has_plan=bool(prev_plan),
+            text_chars=len(goal),
+        )
+        try:
+            self.trajectory.record(
+                "interjection",
+                interjection_kind=kind,
+                source=source,
+                text=goal[:200],
+                prev_goal=prev_goal[:200],
+                prev_plan=prev_plan[:300],
+                turn_id=(self._turn_ctx or {}).get("turn_id"),
+            )
+        except Exception:
+            pass
+        await self.stop_current(reason=f"interjection_{kind}")
+        return await self.submit_text(goal, source=source, wait=wait, context_note=note)
+
+    async def route_utterance(self, text: str, *, source: str = "text", wait: bool = True) -> dict[str, Any]:
+        """HTTP/API entry: route a new utterance as cancel / false trigger / supplement / correction / new task."""
+        goal = (text or "").strip()
+        if not goal:
+            raise ValueError("empty input text")
+        active_task = self._active_task
+        active = self._state != "idle" or (active_task is not None and not active_task.done())
+        if active and bool(getattr(self.cfg.agent, "interjection_enabled", True)):
+            dec = classify_interjection(goal, active_goal=str(self._current_goal or ""), active=True)
+            perf.perf_event(
+                "interjection.classified",
+                interjection_kind=dec.kind,
+                confidence=dec.confidence,
+                reason=dec.reason,
+                source=source,
+                chars=len(goal),
+            )
+            try:
+                self.trajectory.record(
+                    "interjection.classified",
+                    interjection_kind=dec.kind,
+                    confidence=dec.confidence,
+                    reason=dec.reason,
+                    source=source,
+                    text=goal[:200],
+                )
+            except Exception:
+                pass
+            if dec.kind == INTERJECT_FALSE_TRIGGER:
+                self.set_soft_pause(False)
+                self.resume_after_false_trigger("interjection_false_trigger")
+                return {"status": "ignored", "reason": "false_trigger", "goal": goal}
+            if dec.kind == INTERJECT_CANCEL:
+                await self.stop_current(reason="user_cancel")
+                return {"status": "cancelled", "goal": goal}
+            if dec.kind in (INTERJECT_SUPPLEMENT, INTERJECT_CORRECTION):
+                return await self.interject_active(goal, dec.kind, source=source, wait=wait)
+        return await self.submit_text(goal, source=source, wait=wait)
 
     async def submit_partial_speech(
         self,
@@ -1129,6 +1254,7 @@ class SkyDiveRuntime:
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
         early_partial: bool = False,
+        context_note: str = "",
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
@@ -1142,6 +1268,10 @@ class SkyDiveRuntime:
         self._turn_first_action_logged = False
         self._barge_paused = False
         self._barge_resume_ev = None
+        self._active_plan = ""
+        turn_ctx_now = self._turn_ctx or {}
+        traj_turn_id = turn_ctx_now.get("turn_id")
+        traj_trace_id = turn_ctx_now.get("trace_id")
         perf.perf_event(
             "turn.start",
             source=source,
@@ -1149,6 +1279,20 @@ class SkyDiveRuntime:
             proactive_watch=bool(proactive_watch),
             goal_chars=len(goal or ""),
         )
+        try:
+            self.trajectory.record(
+                "turn.start",
+                turn_id=traj_turn_id,
+                trace_id=traj_trace_id,
+                session_id=self.session_id,
+                source=source,
+                goal=goal[:600],
+                early_partial=bool(early_partial),
+                proactive_watch=bool(proactive_watch),
+                has_context_note=bool(context_note),
+            )
+        except Exception:
+            pass
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
         if not instant_clear and not self._server_len_checked:
             self._server_len_checked = True
@@ -1231,6 +1375,7 @@ class SkyDiveRuntime:
         last_attached_frame: ScreenFrame | None = None
         recent_signatures: list[str] = []
         consecutive_waits = 0
+        no_progress_streak = 0
         last_gui_changed = False
         last_gui_fresh = True
         last_gui_diff: float | None = None
@@ -1468,6 +1613,9 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                if step == 1 and context_note:
+                    fast_user_text += f"\n{context_note}\n"
+                    context_note = ""
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
@@ -1519,6 +1667,16 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                ax_state: dict[str, Any] = {"before": None}
+                pre_ax_task: asyncio.Task[Any] | None = None
+                if (
+                    bool(getattr(self.cfg.agent, "effect_ax_probe", True))
+                    and not early_partial
+                    and not proactive_watch
+                    and not (step == 1 and instant_clear)
+                ):
+                    # Runs in a worker thread concurrently with model streaming -> no added latency.
+                    pre_ax_task = asyncio.create_task(asyncio.to_thread(ax_probe.focus_snapshot))
 
                 async def executor_worker() -> None:
                     while True:
@@ -1588,6 +1746,16 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
+                            if (
+                                pre_ax_task is not None
+                                and ax_state["before"] is None
+                                and cmd.verb.lower() not in LOCAL_CONFIRMED_VERBS
+                                and cmd.verb.lower() not in NON_ACTION_VERBS
+                            ):
+                                try:
+                                    ax_state["before"] = await pre_ax_task
+                                except Exception:
+                                    ax_state["before"] = None
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
@@ -1702,6 +1870,24 @@ class SkyDiveRuntime:
                                     "after_early_action",
                                     fresh_after=time.time(),
                                 )
+                        app_running_early: dict[str, bool] = {}
+                        for r in step_results:
+                            if r.command.verb.lower() == "open_app":
+                                nm = str(r.command.args.get("text", "") or "").strip()
+                                if nm:
+                                    try:
+                                        app_running_early[nm] = await asyncio.to_thread(ax_probe.is_app_running, nm)
+                                    except Exception:
+                                        app_running_early[nm] = False
+                        step_results = assess_step_results(
+                            step_results,
+                            visual_diff=None,
+                            fresh=True,
+                            ax_before=None,
+                            ax_after=None,
+                            app_running=app_running_early if app_running_early else None,
+                            min_visible_diff=float(getattr(self.cfg.agent, "effect_min_visible_diff", 0.004)),
+                        )
                         final_status = "early_acted"
                     else:
                         final_status = "early_noop"
@@ -1791,6 +1977,70 @@ class SkyDiveRuntime:
                         and last_gui_diff is not None
                         and last_gui_diff >= float(self.cfg.agent.reflect_fast_accept_min_diff)
                     )
+
+                # --- Phase 1 strict effect + evidence classification (post-action observation) ---
+                ax_after: dict[str, Any] | None = None
+                step_effect_diff = last_gui_diff if had_gui_action else None
+                if (
+                    bool(getattr(self.cfg.agent, "effect_ax_probe", True))
+                    and had_gui_action
+                    and not is_pure_wait
+                ):
+                    try:
+                        ax_after = await asyncio.to_thread(ax_probe.focus_snapshot)
+                    except Exception:
+                        ax_after = None
+                app_running: dict[str, bool] = {}
+                for r in step_results:
+                    if r.command.verb.lower() == "open_app":
+                        nm = str(r.command.args.get("text", "") or "").strip()
+                        if nm:
+                            try:
+                                app_running[nm] = await asyncio.to_thread(ax_probe.is_app_running, nm)
+                            except Exception:
+                                app_running[nm] = False
+                if step_results:
+                    step_results = assess_step_results(
+                        step_results,
+                        visual_diff=step_effect_diff,
+                        fresh=(last_gui_fresh if had_gui_action else True),
+                        ax_before=ax_state.get("before"),
+                        ax_after=ax_after,
+                        app_running=app_running if app_running else None,
+                        min_visible_diff=float(getattr(self.cfg.agent, "effect_min_visible_diff", 0.004)),
+                    )
+                    for r in step_results:
+                        try:
+                            perf.perf_event(
+                                "action.effect",
+                                step=step,
+                                verb=r.command.verb,
+                                ok=bool(r.ok),
+                                effect=r.effect,
+                                visual_diff=(r.evidence or {}).get("visual_diff"),
+                                readback=(r.evidence or {}).get("readback"),
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        effect_counts: dict[str, int] = {}
+                        for rr in step_results:
+                            effect_counts[rr.effect] = effect_counts.get(rr.effect, 0) + 1
+                        self.trajectory.record(
+                            "step.actions",
+                            turn_id=traj_turn_id,
+                            trace_id=traj_trace_id,
+                            step=step,
+                            signature=step_signature(step_results),
+                            actions=[r.to_dict() for r in step_results],
+                            fast_ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
+                            fast_usage=fast_usage,
+                            visual_diff=round(float(step_effect_diff), 4) if step_effect_diff is not None else None,
+                            fresh=bool(last_gui_fresh) if had_gui_action else True,
+                            effect_counts=effect_counts,
+                        )
+                    except Exception:
+                        pass
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1830,7 +2080,8 @@ class SkyDiveRuntime:
                     )
                 burst_action_results.extend(step_results)
 
-                step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
+                step_sig = step_signature(step_results)
+                no_progress_hit = False
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
@@ -1843,11 +2094,22 @@ class SkyDiveRuntime:
                         burst_steps = max(1, self.cfg.agent.fast_burst_max_steps - 2)
                 else:
                     consecutive_waits = 0
-                    if had_gui_action and step_signature:
-                        recent_signatures.append(step_signature)
+                    if had_gui_action and step_sig:
+                        recent_signatures.append(step_sig)
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
                     cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
+                    if had_gui_action:
+                        step_made_progress = any(
+                            r.effect in (EFFECT_CONFIRMED, EFFECT_VISIBLE_CHANGE) for r in step_results
+                        ) or had_live_motion
+                        if step_made_progress:
+                            no_progress_streak = 0
+                        else:
+                            no_progress_streak += 1
+                    no_progress_hit = no_progress_streak >= max(
+                        1, int(getattr(self.cfg.agent, "no_progress_streak_limit", 3))
+                    )
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
@@ -1857,6 +2119,7 @@ class SkyDiveRuntime:
                     or fast_escalated
                     or (not had_gui_action)
                     or repeated_same_action
+                    or no_progress_hit
                     or barge_interrupted_step
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (step >= self.cfg.agent.max_steps_per_task)
@@ -1866,7 +2129,7 @@ class SkyDiveRuntime:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
                     summary = "; ".join(
-                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
+                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'} [{r.effect}]" for r in step_results
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
@@ -1889,6 +2152,21 @@ class SkyDiveRuntime:
                 hit_burst_cap = (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps)) and not fast_emitted_done
                 empty_stop = not step_results
                 fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
+                # Phase 1: a `say`-only turn WITHOUT `done` is an incomplete fast protocol reply
+                # (e.g. the model narrates "正在创建文件..." without acting). Never treat it as a
+                # finished answer: route to the slow verifier unless the plan came from a prior reflection.
+                say_only_unconfirmed = (
+                    (not any_gui_executed_in_task)
+                    and not fast_emitted_done
+                    and not fast_escalated
+                    and not from_reflect
+                    and not proactive_watch
+                    and not had_error
+                    and not repeated_same_action
+                    and not no_progress_hit
+                    and not hit_burst_cap
+                    and not empty_stop
+                )
                 needs_reflect = (
                     self.cfg.agent.reflect_mode.lower() == "always"
                     or any_gui_executed_in_task
@@ -1896,8 +2174,10 @@ class SkyDiveRuntime:
                     or fast_gave_up_noop
                     or had_error
                     or repeated_same_action
+                    or no_progress_hit
                     or hit_burst_cap
                     or empty_stop
+                    or say_only_unconfirmed
                 )
 
                 # ScreenCaptureKit excludes our HUD, so the reflector cannot verify it visually.
@@ -1959,6 +2239,13 @@ class SkyDiveRuntime:
                         "click", "double_click", "right_click", "move", "scroll", "type", "press",
                         "hotkey", "wait", "open_app", "open_url", "say", "done", "noop",
                     })
+                    # Phase 1: screenshot change alone can NEVER approve completion. When
+                    # `fast_accept_requires_confirmed` is on, every GUI action must carry read-back
+                    # confirmed evidence (AX value/focus/app running); otherwise run the LLM reflect.
+                    if bool(getattr(self.cfg.agent, "fast_accept_requires_confirmed", True)):
+                        completion_evidence_ok = has_confirmed_gui_evidence(burst_action_results)
+                    else:
+                        completion_evidence_ok = bool(last_gui_changed and fast_accept_diff is not None)
                     fast_accepted = bool(
                         fast_emitted_done
                         and not had_error
@@ -1966,20 +2253,21 @@ class SkyDiveRuntime:
                         and not fast_escalated
                         and not fast_gave_up_noop
                         and not repeated_same_action
+                        and not no_progress_hit
                         and not hit_burst_cap
                         and not empty_stop
                         and bool(burst_action_results)
                         and all(r.ok and not r.error for r in burst_action_results)
                         and all(r.command.verb.lower() in ordinary_verbs for r in burst_action_results)
                         and any(r.command.verb not in ("say", "done", "noop", *_OVERLAY_VERBS) for r in burst_action_results)
-                        and last_gui_changed
-                        and fast_accept_diff is not None
+                        and completion_evidence_ok
                     )
                     if fast_accepted:
                         perf.perf_event(
                             "reflect.fast_accept", step=step,
-                            diff_ratio=round(float(fast_accept_diff), 4),
+                            diff_ratio=round(float(fast_accept_diff or 0.0), 4),
                             actions=len(burst_action_results),
+                            evidence="confirmed",
                         )
                         needs_reflect = False
 
@@ -2005,6 +2293,12 @@ class SkyDiveRuntime:
                     loop_note = (
                         f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
                         "Abandon this failing sequence and choose a completely different strategy toward the main goal."
+                    )
+                elif no_progress_hit:
+                    loop_note = (
+                        f"Fast executor performed {no_progress_streak} consecutive GUI steps with NO visible screen change "
+                        f"and NO confirmed effect (latest: {recent_signatures[-1] if recent_signatures else 'n/a'}). "
+                        "Do NOT repeat the same click/type/scroll; inspect the screen, reconsider coordinates/targets, or switch strategy."
                     )
                 elif consecutive_waits >= 6:
                     loop_note = (
@@ -2073,6 +2367,7 @@ class SkyDiveRuntime:
                         or fast_escalated
                         or fast_gave_up_noop
                         or repeated_same_action
+                        or no_progress_hit
                         or hit_burst_cap
                         or empty_stop
                         or any(
@@ -2122,7 +2417,22 @@ class SkyDiveRuntime:
                     burst_steps = 0
                     recent_signatures.clear()
                     consecutive_waits = 0
+                    no_progress_streak = 0
                     from_reflect = True
+                    try:
+                        self.trajectory.record(
+                            "reflection",
+                            turn_id=traj_turn_id,
+                            trace_id=traj_trace_id,
+                            step=step,
+                            mode="full" if full_reflect else "lightweight",
+                            elapsed_ms=round(float(getattr(report, "elapsed_ms", 0.0) or 0.0), 1),
+                            decision=report.decision.model_dump(),
+                            usage=report.usage,
+                            loop_note=loop_note[:300] if loop_note else None,
+                        )
+                    except Exception:
+                        pass
                     if report.evicted_before_call:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
@@ -2138,7 +2448,7 @@ class SkyDiveRuntime:
                     if task_mem_scope:
                         try:
                             plan_txt = (decision.next_action_plan or "").strip()
-                            reason_txt = str(decision.reason or "").strip()
+                            reason_txt = str(getattr(decision, "reason", "") or "").strip()
                             self.task_memory.record_facts(
                                 f"{reason_txt}\n{plan_txt}", source="reflection"
                             )
@@ -2192,11 +2502,28 @@ class SkyDiveRuntime:
                         else:
                             assert bash_cmd is not None
                             await self._emit("bash.started", step=step, command=bash_cmd)
-                            bash_res = await run_safe_bash(
-                                bash_cmd,
-                                cwd=self.history.session_dir,
-                                timeout_s=self.cfg.agent.slow_bash_timeout_s,
-                            )
+                            safety = classify_bash_command(bash_cmd)
+                            try:
+                                perf.perf_event("safety.bash", step=step, command=bash_cmd[:200], **safety.to_dict())
+                            except Exception:
+                                pass
+                            if safety.outcome == "allow":
+                                bash_res = await run_safe_bash(
+                                    bash_cmd,
+                                    cwd=self.history.session_dir,
+                                    timeout_s=self.cfg.agent.slow_bash_timeout_s,
+                                )
+                            else:
+                                reason_txt = f"{safety.outcome}: {safety.reason}"
+                                bash_res = BashExecResult(
+                                    command=bash_cmd,
+                                    exit_code=-1,
+                                    stdout="",
+                                    stderr=reason_txt,
+                                    elapsed_ms=0.0,
+                                    blocked=True,
+                                    block_reason=reason_txt,
+                                )
                             self.history.log_bash(
                                 bash_res.command,
                                 exit_code=bash_res.exit_code,
@@ -2214,6 +2541,21 @@ class SkyDiveRuntime:
                                 timed_out=bash_res.timed_out,
                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
                             )
+                            try:
+                                self.trajectory.record(
+                                    "bash.result",
+                                    turn_id=traj_turn_id,
+                                    trace_id=traj_trace_id,
+                                    step=step,
+                                    command=bash_res.command[:300],
+                                    exit_code=bash_res.exit_code,
+                                    blocked=bool(bash_res.blocked),
+                                    timed_out=bool(bash_res.timed_out),
+                                    elapsed_ms=round(bash_res.elapsed_ms, 1),
+                                    effect="confirmed" if (bash_res.exit_code == 0 and not bash_res.blocked) else "error",
+                                )
+                            except Exception:
+                                pass
                             report = await self.reflector.evaluate_with_bash(
                                 goal=goal,
                                 step=step,
@@ -2308,6 +2650,7 @@ class SkyDiveRuntime:
                     final_status = "paused"
                     break
                 active_plan = decision.next_action_plan
+                self._active_plan = str(active_plan or "")
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
@@ -2361,11 +2704,26 @@ class SkyDiveRuntime:
             self._barge_paused = False
             self._barge_resume_ev = None
             self._turn_ctx = {}
-            perf.perf_event(
-                "turn.end",
-                elapsed_ms=round((time.monotonic() - getattr(self, "_turn_mono", time.monotonic())) * 1000.0, 1),
-                cancelled=bool(self._cancel_event.is_set()),
-            )
+            try:
+                turn_elapsed_ms = round((time.monotonic() - getattr(self, "_turn_mono", time.monotonic())) * 1000.0, 1)
+                perf.perf_event(
+                    "turn.end",
+                    elapsed_ms=turn_elapsed_ms,
+                    cancelled=bool(self._cancel_event.is_set()),
+                )
+                self.trajectory.record(
+                    "turn.end",
+                    turn_id=traj_turn_id,
+                    trace_id=traj_trace_id,
+                    session_id=self.session_id,
+                    status=final_status,
+                    total_steps=step,
+                    elapsed_ms=turn_elapsed_ms,
+                    cancelled=bool(self._cancel_event.is_set()),
+                )
+            except Exception:
+                pass
+            self._active_plan = ""
             if acted_any:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
@@ -2388,3 +2746,7 @@ class SkyDiveRuntime:
             await self.llm.release_remote_session()  # type: ignore[attr-defined]
         if self._owns_asr and hasattr(self.asr, "aclose"):
             await self.asr.aclose()  # type: ignore[attr-defined]
+        try:
+            self.trajectory.close()
+        except Exception:
+            pass

@@ -228,6 +228,13 @@ class AgentConfig:
     dynamic_keyframe_min_diff: float = 0.01  # minimum visual diff vs last attached keyframe to attach a new screenshot
     reflect_reuse_unchanged_frame: bool = True  # skip re-attaching a post-action screenshot identical to the last attached frame (saves reflect image prefill tokens)
     reflect_unchanged_diff: float = 0.002  # <= this visual diff ratio counts as unchanged for reflect image reuse
+    # Phase 1 verification / safety / loop / interjection / trajectory controls
+    effect_ax_probe: bool = True  # capture focused-element AX snapshot before/after steps for read-back verification (no full AX tree in prompts)
+    effect_min_visible_diff: float = 0.004  # minimum screenshot diff ratio counted as visible_change evidence
+    fast_accept_requires_confirmed: bool = True  # NEVER accept task completion on screenshot change alone; requires confirmed read-back evidence
+    no_progress_streak_limit: int = 3  # consecutive GUI steps with no visible change and no confirmed effect trigger a loop note
+    interjection_enabled: bool = True  # classify mid-task utterances (supplement/correction/cancel/false_trigger/new_task)
+    trajectory_enabled: bool = True  # async JSONL trajectory recorder (runs/<session>/trajectory.jsonl)
     fresh_context_per_task: bool = False  # 新任务（上一任务已结束）清空活跃上下文，避免历史 token 堆积；改口保留
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
@@ -434,6 +441,24 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if v := os.environ.get("SKYDIVE_REFLECT_UNCHANGED_DIFF"):
         try:
             cfg.agent.reflect_unchanged_diff = float(v)
+        except ValueError:
+            pass
+    for env_key, attr in (
+        ("SKYDIVE_EFFECT_AX_PROBE", "effect_ax_probe"),
+        ("SKYDIVE_FAST_ACCEPT_REQUIRES_CONFIRMED", "fast_accept_requires_confirmed"),
+        ("SKYDIVE_INTERJECTION_ENABLED", "interjection_enabled"),
+        ("SKYDIVE_TRAJECTORY_ENABLED", "trajectory_enabled"),
+    ):
+        if v := os.environ.get(env_key):
+            setattr(cfg.agent, attr, v.strip().lower() in {"1", "true", "yes", "on"})
+    if v := os.environ.get("SKYDIVE_EFFECT_MIN_VISIBLE_DIFF"):
+        try:
+            cfg.agent.effect_min_visible_diff = float(v)
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_NO_PROGRESS_STREAK_LIMIT"):
+        try:
+            cfg.agent.no_progress_streak_limit = int(v)
         except ValueError:
             pass
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

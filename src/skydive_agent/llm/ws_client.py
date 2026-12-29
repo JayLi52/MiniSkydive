@@ -28,6 +28,7 @@ import websockets
 from .. import telemetry as perf
 from ..config import LLMConfig
 from .client import LLMCallResult, LLMRequestCancelled, _valid_temperature
+from .strata_metrics import build_strata_metrics
 
 _IMG_MAGIC = b"SDIMG1"  # binary upload frame: magic(6) + sha256(32) + mime(1) + raw JPEG/PNG
 _IMG_MIME_TO_CODE = {"image/jpeg": 1, "image/jpg": 1, "image/png": 2}
@@ -50,6 +51,8 @@ class WsDualModeLLM:
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
         self.last_resume_first_token_ms: float | None = None
+        self.last_timings: dict[str, Any] = {}
+        self.last_strata_metrics: dict[str, Any] = {}
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
         self._queues: dict[str, asyncio.Queue] = {}
@@ -331,6 +334,7 @@ class WsDualModeLLM:
                     fut.set_result(found)
                 if info.get("t_cancel") is not None and not info.get("ack_logged"):
                     info["ack_logged"] = True
+                    info["t_cancel_ack"] = time.perf_counter()
                     perf.perf_event(
                         "llm.cancel.ack",
                         request_id=rid,
@@ -397,6 +401,11 @@ class WsDualModeLLM:
                     finish=msg.get("finish"),
                     **self._trace_fields(info),
                 )
+            _rec = self._recent.setdefault(rid, {})
+            _rec["cancel_t"] = info.get("t_cancel")
+            _rec["cancel_ack_t"] = info.get("t_cancel_ack")
+            _rec["cancel_done_t"] = time.perf_counter()
+            _rec["engine_stopped"] = bool(msg.get("engine_stopped"))
             self._active.pop(rid, None)
             return
         if t == "error":
@@ -812,6 +821,8 @@ class WsDualModeLLM:
         self.last_ttft_ms = None
         self.last_resume_first_token_ms = None
         self.last_vision_stats = {}
+        self.last_timings = {}
+        self.last_strata_metrics = {}
         t0 = time.perf_counter()
         params = self._fast_params()
         original_messages = messages
@@ -849,21 +860,41 @@ class WsDualModeLLM:
                     finished = True
                     self.last_usage = m.get("usage") or {}
                     usage = self.last_usage if isinstance(self.last_usage, dict) else {}
-                    details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
                     vision_info = m.get("vision") if isinstance(m.get("vision"), dict) else {}
                     self.last_vision_stats = dict(vision_info)
                     cancelled = bool(m.get("cancelled"))
+                    timings = m.get("timings") if isinstance(m.get("timings"), dict) else {}
+                    self.last_timings = dict(timings)
+                    rec = self._recent.get(rid) or {}
+                    cancel_t = rec.get("cancel_t")
+                    cancel_ack_ms = (
+                        round((rec["cancel_ack_t"] - cancel_t) * 1000.0, 1)
+                        if cancel_t is not None and rec.get("cancel_ack_t") is not None else None
+                    )
+                    cancel_done_ms = (
+                        round((rec["cancel_done_t"] - cancel_t) * 1000.0, 1)
+                        if cancel_t is not None and rec.get("cancel_done_t") is not None else None
+                    )
+                    cancel_stop_ms = cancel_done_ms if (cancel_done_ms is not None and rec.get("engine_stopped")) else None
+                    metrics = build_strata_metrics(
+                        usage, timings,
+                        total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        cancel_ack_ms=cancel_ack_ms,
+                        cancel_done_ms=cancel_done_ms,
+                        cancel_stop_ms=cancel_stop_ms,
+                        vision=vision_info,
+                    )
+                    self.last_strata_metrics = metrics
                     perf.perf_event(
                         "llm.request.end", request_id=rid, transport=self._transport_name, call="fast",
                         status="cancelled" if cancelled else "ok",
-                        total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         ttft_ms=round(self.last_ttft_ms, 1) if self.last_ttft_ms is not None else None,
-                        prompt_tokens=usage.get("prompt_tokens"),
-                        cached_tokens=details.get("cached_tokens"),
-                        completion_tokens=usage.get("completion_tokens"),
-                        vision_cache_hits=vision_info.get("cache_hits"),
-                        vision_cache_misses=vision_info.get("cache_misses"),
+                        **metrics,
                         session_op=self._session_ops.get(rid),
+                    )
+                    perf.perf_event(
+                        "llm.strata.stats", request_id=rid, transport=self._transport_name, call="fast",
+                        **metrics,
                     )
                     info = self._active.get(rid) or {}
                     if cancelled and not info.get("self_cancel"):
@@ -956,6 +987,8 @@ class WsDualModeLLM:
     async def _reflect_primary(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> LLMCallResult:
         t0 = time.perf_counter()
         self.last_vision_stats = {}
+        self.last_timings = {}
+        self.last_strata_metrics = {}
         reflect_mode = "lightweight" if lightweight else "full"
         if lightweight:
             # P0-6/P0-7: share the exact fast-action template prefix (no thinking, no response_format
@@ -1004,20 +1037,41 @@ class WsDualModeLLM:
                     self.last_usage = m.get("usage") or {}
                     cancelled = bool(m.get("cancelled"))
                     usage = self.last_usage if isinstance(self.last_usage, dict) else {}
-                    details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
                     vision_info = m.get("vision") if isinstance(m.get("vision"), dict) else {}
                     self.last_vision_stats = dict(vision_info)
+                    timings = m.get("timings") if isinstance(m.get("timings"), dict) else {}
+                    self.last_timings = dict(timings)
+                    rec = self._recent.get(rid) or {}
+                    cancel_t = rec.get("cancel_t")
+                    cancel_ack_ms = (
+                        round((rec["cancel_ack_t"] - cancel_t) * 1000.0, 1)
+                        if cancel_t is not None and rec.get("cancel_ack_t") is not None else None
+                    )
+                    cancel_done_ms = (
+                        round((rec["cancel_done_t"] - cancel_t) * 1000.0, 1)
+                        if cancel_t is not None and rec.get("cancel_done_t") is not None else None
+                    )
+                    cancel_stop_ms = cancel_done_ms if (cancel_done_ms is not None and rec.get("engine_stopped")) else None
+                    metrics = build_strata_metrics(
+                        usage, timings,
+                        total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        cancel_ack_ms=cancel_ack_ms,
+                        cancel_done_ms=cancel_done_ms,
+                        cancel_stop_ms=cancel_stop_ms,
+                        vision=vision_info,
+                    )
+                    self.last_strata_metrics = metrics
                     perf.perf_event(
                         "llm.request.end", request_id=rid, transport=self._transport_name, call="reflect",
                         reflect_mode=reflect_mode,
                         status="cancelled" if cancelled else "ok",
-                        total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                        prompt_tokens=usage.get("prompt_tokens"),
-                        cached_tokens=details.get("cached_tokens"),
-                        completion_tokens=usage.get("completion_tokens"),
-                        vision_cache_hits=vision_info.get("cache_hits"),
-                        vision_cache_misses=vision_info.get("cache_misses"),
+                        **metrics,
                         session_op=self._session_ops.get(rid),
+                    )
+                    perf.perf_event(
+                        "llm.strata.stats", request_id=rid, transport=self._transport_name, call="reflect",
+                        reflect_mode=reflect_mode,
+                        **metrics,
                     )
                     info = self._active.get(rid) or {}
                     if cancelled and not info.get("self_cancel"):

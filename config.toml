@@ -106,6 +106,8 @@ reflect_lightweight = true  # ordinary OK steps: prefix-sharing no-thinking refl
 reflect_fast_accept = true  # ordinary GUI action + fast done + all ok + fresh visible screen change >=1% -> deterministic check passes, skip LLM reflect (target <=500ms/near 0)
 dynamic_keyframes = true  # visual history A/B winner: attach only visually changed keyframes; skip unchanged duplicate screenshots (reference previous seq)
 dynamic_keyframe_min_diff = 0.01  # min visual diff ratio vs last attached keyframe to attach a new screenshot
+reflect_reuse_unchanged_frame = true  # skip duplicate unchanged post-action image in reflect (reference previous seq; saves ~1K image prefill tokens)
+reflect_unchanged_diff = 0.002  # <= this visual diff ratio counts as unchanged for reflect image reuse
 coord_space = "pixel"
 display_target = "auto"  # "auto" (follow active cursor/window screen) | monitor ID ("1", "2", ...)
 dry_run = false

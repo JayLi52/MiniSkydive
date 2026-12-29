@@ -1798,6 +1798,36 @@ class SkyDiveRuntime:
                         step_results,
                         coord_space=self.cfg.agent.coord_space,
                     )
+                # P0-6/P2: when the post-action screenshot did not visibly change vs the last attached
+                # frame, do not append a duplicate image to the reflect prompt; reference the existing seq.
+                reflect_frame = post_frame
+                reflect_frame_warning = post_action_stale_note
+                if (
+                    self.cfg.agent.reflect_reuse_unchanged_frame
+                    and had_gui_action
+                    and not is_pure_wait
+                    and post_frame is not None
+                    and post_frame_fresh
+                    and diff_base is not None
+                    and last_gui_diff is not None
+                    and last_gui_diff <= float(self.cfg.agent.reflect_unchanged_diff)
+                ):
+                    reflect_frame = None
+                    unchanged_note = (
+                        f"Screen unchanged since previously attached screenshot seq={diff_base.seq} "
+                        f"(new capture seq={post_frame.seq} archived in {self.history.history_path}); "
+                        "use the previously attached screenshot for verification.\n"
+                    )
+                    reflect_frame_warning = (
+                        f"{reflect_frame_warning}\n" if reflect_frame_warning else ""
+                    ) + unchanged_note
+                    perf.perf_event(
+                        "reflect.image_skipped",
+                        step=step,
+                        seq=post_frame.seq,
+                        ref_seq=diff_base.seq,
+                        diff_ratio=round(float(last_gui_diff), 4),
+                    )
                 burst_action_results.extend(step_results)
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
@@ -2053,8 +2083,9 @@ class SkyDiveRuntime:
                     await self._emit("reflection.started", step=step)
                     t_ref = time.monotonic()
                     perf.perf_event(
-                        "reflect.start", step=step, images=(1 if post_frame is not None else 0),
+                        "reflect.start", step=step, images=(1 if reflect_frame is not None else 0),
                         reflect_mode="full" if full_reflect else "lightweight",
+                        image_skipped=bool(reflect_frame is None and post_frame is not None),
                     )
                     report = await self.reflector.evaluate(
                         coord_space=self.cfg.agent.coord_space,
@@ -2062,10 +2093,10 @@ class SkyDiveRuntime:
                         step=step,
                         action_results=burst_action_results,
                         memory=self.memory,
-                        post_action_frame=post_frame,
+                        post_action_frame=reflect_frame,
                         history_path=str(self.history.history_path),
                         loop_note=loop_note,
-                        frame_warning=post_action_stale_note,
+                        frame_warning=reflect_frame_warning,
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
                         lightweight=not full_reflect,

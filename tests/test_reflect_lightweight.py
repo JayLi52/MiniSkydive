@@ -250,3 +250,43 @@ def test_runtime_fast_accept_works_for_multistep_click_then_done(tmp_path):
     assert res["status"] == "completed"
     assert llm.light_calls == 0 and llm.full_calls == 0
     assert all(s["reflection"] is None for s in res["steps"])
+
+
+def test_reflect_reuses_unchanged_frame_without_duplicate_image(tmp_path):
+    completed_json = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+    same = _jpeg()
+
+    def same_provider(seq: int) -> ScreenFrame:
+        return ScreenFrame(jpeg_bytes=same, width=320, height=180, seq=seq, ts=time.time() + 10.0)
+
+    class _CaptureReflectLLM(_AgentLLM):
+        def __init__(self):
+            super().__init__(["click 1 1\n", 'done "ok"\n'], completed_json)
+            self.light_messages: list[list[dict]] = []
+
+        async def reflect_lightweight(self, messages):
+            self.light_messages.append(messages)
+            return await super().reflect_lightweight(messages)
+
+    async def run(reuse: bool):
+        llm = _CaptureReflectLLM()
+        rt = _mk_runtime(tmp_path / f"reuse-{reuse}", llm, frame_provider=same_provider)
+        rt.cfg.agent.reflect_reuse_unchanged_frame = reuse
+        res = await rt.submit_text("click button", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(run(True))
+    assert res["status"] == "completed"
+    assert llm.light_calls == 1 and len(llm.light_messages) == 1
+    last = llm.light_messages[0][-1]
+    assert isinstance(last["content"], str)
+    assert "Screen unchanged since previously attached screenshot seq=" in last["content"]
+    # reflect.start records images=0 / image_skipped=True
+    steps = res["steps"]
+    assert steps and steps[0]["reflection"] is not None
+
+    res2, llm2 = asyncio.run(run(False))
+    assert res2["status"] == "completed" and llm2.light_calls == 1
+    last2 = llm2.light_messages[0][-1]
+    assert isinstance(last2["content"], list)
+    assert any(p.get("type") == "image_url" for p in last2["content"])

@@ -226,6 +226,8 @@ class AgentConfig:
     reflect_fast_accept_min_diff: float = 0.01  # minimum visual diff ratio required for deterministic fast accept
     dynamic_keyframes: bool = True  # visual history A/B winner: attach only visually changed keyframes (skip duplicate screenshots)
     dynamic_keyframe_min_diff: float = 0.01  # minimum visual diff vs last attached keyframe to attach a new screenshot
+    reflect_reuse_unchanged_frame: bool = True  # skip re-attaching a post-action screenshot identical to the last attached frame (saves reflect image prefill tokens)
+    reflect_unchanged_diff: float = 0.002  # <= this visual diff ratio counts as unchanged for reflect image reuse
     fresh_context_per_task: bool = False  # 新任务（上一任务已结束）清空活跃上下文，避免历史 token 堆积；改口保留
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
@@ -425,6 +427,13 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if v := os.environ.get("SKYDIVE_DYNAMIC_KEYFRAME_MIN_DIFF"):
         try:
             cfg.agent.dynamic_keyframe_min_diff = float(v)
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_REFLECT_REUSE_UNCHANGED"):
+        cfg.agent.reflect_reuse_unchanged_frame = v.strip().lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_REFLECT_UNCHANGED_DIFF"):
+        try:
+            cfg.agent.reflect_unchanged_diff = float(v)
         except ValueError:
             pass
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

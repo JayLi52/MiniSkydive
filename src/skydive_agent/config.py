@@ -73,8 +73,9 @@ class LLMConfig:
     fast_reasoning_effort: str = "low"  # Top-level `reasoning_effort` for endpoints that cannot disable thinking (e.g. Kimi K3)
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
-    transport: str = "http"  # "http" (OpenAI-compatible) | "ws" (Strata WS chat, in-band cancel)
+    transport: str = "http"  # "http" (OpenAI-compatible) | "ws" (Strata WS chat, in-band cancel) | "ws_session" (stateful session manager: append/sync/pause/resume)
     ws_url: str = ""  # WS chat endpoint, e.g. ws://127.0.0.1:18004 (used when transport=ws)
+    ws_session_url: str = ""  # stateful session WS endpoint, e.g. ws://127.0.0.1:18003 (used when transport=ws_session)
     deployment: str = "auto"  # explicit model-server location: "local" | "remote" | "auto" (URL heuristic only for auto)
 
     def api_key(self) -> str | None:
@@ -305,6 +306,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.transport = v.strip().lower()
     if v := os.environ.get("SKYDIVE_WS_URL"):
         cfg.llm.ws_url = v.strip()
+    if v := os.environ.get("SKYDIVE_WS_SESSION_URL"):
+        cfg.llm.ws_session_url = v.strip()
     if v := os.environ.get("SKYDIVE_LLM_DEPLOYMENT"):
         cfg.llm.deployment = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):

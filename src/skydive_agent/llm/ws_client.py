@@ -1,7 +1,10 @@
-"""WS transport DualModeLLM（档2）：把 fast/reflect 调用走 Strata WS chat 端点(8004)。
+"""WS transport DualModeLLM（档2）：把 fast/reflect 调用走 Strata WS 端点。
 
-上下文仍由 MiniSkydive 管理（System1/2 + 压缩），本类只做传输：
-- 持久 WS 连接，gen 帧发完整 messages + session/turn/trace 关联；token/done/error 帧流式回；
+两种端点：
+- `transport=ws` → 8004 `ws_chat`（无状态）：每次 gen 发完整 messages + session/turn/trace 关联；
+- `transport=ws_session` → 8003 `ws_session`（有状态 Session Manager，P1-1/P1-2）：服务端按
+  `session_id` 保存上下文与版本；客户端只发增量 `append`（前缀一致时）或 `sync`（分叉/重连），
+  支持 `pause`/`resume`（引擎窗口停→保留 partial→continue_final_message 续写）；
 - 任务被 cancel（stop_current / VAD 立即打断）时发**带内 cancel 帧** → 引擎窗口边界即停；
   `state CANCEL_ACK` 表示服务端已收到，`done cancelled engine_stopped=true` 表示引擎真正停止；
 - 结构化输出：与服务端 `response_format` 对齐（json_object 由服务端校验后整段返回）；
@@ -33,7 +36,16 @@ class WsDualModeLLM:
     def __init__(self, cfg: LLMConfig, *, session_id: str | None = None):
         self.cfg = cfg
         self.session_id = session_id or f"s_{uuid.uuid4().hex[:16]}"
-        self.ws_url = cfg.ws_url or "ws://127.0.0.1:18004"
+        self._stateful = str(getattr(cfg, "transport", "") or "").lower() == "ws_session"
+        self._transport_name = "ws_session" if self._stateful else "ws"
+        if self._stateful:
+            self.ws_url = getattr(cfg, "ws_session_url", "") or cfg.ws_url or "ws://127.0.0.1:18003"
+        else:
+            self.ws_url = cfg.ws_url or "ws://127.0.0.1:18004"
+        # P1-1: per-session client-side view of server state (message hashes + server version)
+        self._session_track: dict[str, dict[str, Any]] = {}
+        self._pending_session: dict[str, dict[str, Any]] = {}
+        self.last_session_info: dict[str, Any] = {}
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
         self._ws: Any = None
@@ -90,29 +102,110 @@ class WsDualModeLLM:
                 out[key] = tr[key]
         return out
 
+    def _apply_session_done(self, rid: str, msg: dict[str, Any]) -> None:
+        pend = self._pending_session.pop(rid, None)
+        if not pend or msg.get("type") != "done":
+            return
+        sess = msg.get("session") if isinstance(msg.get("session"), dict) else {}
+        if sess.get("version") is not None:
+            try:
+                ver = int(sess["version"])
+            except Exception:  # noqa: BLE001
+                ver = None
+            if ver is not None:
+                self._session_track[pend["sid"]] = {"hashes": pend["hashes"], "version": ver}
+                self.last_session_info = {
+                    "session_id": pend["sid"],
+                    "version": ver,
+                    "messages": sess.get("messages"),
+                    "appended": sess.get("appended"),
+                    "synced": bool(sess.get("synced")),
+                    "trimmed": sess.get("trimmed"),
+                    "mode": pend.get("mode"),
+                }
+
     def _resolve_pending(self, rid: str, msg: dict[str, Any]) -> None:
         info = self._active.get(rid)
-        if not info:
-            return
         t = msg.get("type")
-        if t == "state" and msg.get("state") == "CANCEL_ACK":
-            found = bool(msg.get("found"))
-            self._recent.setdefault(rid, {})["ack_found"] = found
-            fut = info.get("ack")
-            if fut is not None and not fut.done():
-                fut.set_result(found)
-            if info.get("t_cancel") is not None and not info.get("ack_logged"):
-                info["ack_logged"] = True
+        if not info:
+            if t in ("done", "error") and not msg.get("paused"):
+                self._pending_session.pop(rid, None)
+            return
+        if t == "state" and msg.get("state") in ("CANCEL_ACK", "PAUSE_ACK", "RESUME_ACK"):
+            if msg.get("state") == "CANCEL_ACK":
+                found = bool(msg.get("found"))
+                self._recent.setdefault(rid, {})["ack_found"] = found
+                fut = info.get("ack")
+                if fut is not None and not fut.done():
+                    fut.set_result(found)
+                if info.get("t_cancel") is not None and not info.get("ack_logged"):
+                    info["ack_logged"] = True
+                    perf.perf_event(
+                        "llm.cancel.ack",
+                        request_id=rid,
+                        transport=self._transport_name,
+                        ack_ms=round((time.perf_counter() - info["t_cancel"]) * 1000.0, 1),
+                        found=found,
+                        **self._trace_fields(info),
+                    )
+            elif msg.get("state") == "PAUSE_ACK":
                 perf.perf_event(
-                    "llm.cancel.ack",
+                    "llm.pause.ack",
                     request_id=rid,
-                    transport="ws",
-                    ack_ms=round((time.perf_counter() - info["t_cancel"]) * 1000.0, 1),
-                    found=found,
+                    transport=self._transport_name,
+                    found=bool(msg.get("found")),
+                    matched_kind=msg.get("kind"),
+                    ack_ms=round((time.perf_counter() - info["t_pause"]) * 1000.0, 1)
+                    if info.get("t_pause") is not None else None,
                     **self._trace_fields(info),
                 )
             return
-        if t in ("done", "error"):
+        if t == "done":
+            if msg.get("paused") and not msg.get("cancelled"):
+                # pause ack: engine stopped and partial is kept by the server; keep the stream alive
+                info["paused"] = True
+                self._apply_session_done(rid, msg)
+                self._recent.setdefault(rid, {})["paused"] = msg
+                perf.perf_event(
+                    "llm.pause.done",
+                    request_id=rid,
+                    transport=self._transport_name,
+                    finish=msg.get("finish"),
+                    paused_chars=msg.get("paused_chars"),
+                    engine_stopped=bool(msg.get("engine_stopped")),
+                    **self._trace_fields(info),
+                )
+                if info.get("resume_requested"):
+                    info["resume_requested"] = False
+                    info["paused"] = False
+                    asyncio.create_task(self._send_control("resume", rid))
+                return
+            info["done_seen"] = True
+            info["paused"] = False
+            self._apply_session_done(rid, msg)
+            self._recent.setdefault(rid, {})["done"] = msg
+            if len(self._recent) > 64:
+                for old in list(self._recent)[: len(self._recent) - 64]:
+                    self._recent.pop(old, None)
+            fut = info.get("done")
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            if info.get("t_cancel") is not None and not info.get("done_logged"):
+                info["done_logged"] = True
+                perf.perf_event(
+                    "llm.cancel.done",
+                    request_id=rid,
+                    transport=self._transport_name,
+                    done_ms=round((time.perf_counter() - info["t_cancel"]) * 1000.0, 1),
+                    cancelled=bool(msg.get("cancelled")),
+                    engine_stopped=bool(msg.get("engine_stopped")),
+                    finish=msg.get("finish"),
+                    **self._trace_fields(info),
+                )
+            self._active.pop(rid, None)
+            return
+        if t == "error":
+            self._pending_session.pop(rid, None)
             info["done_seen"] = True
             self._recent.setdefault(rid, {})["done"] = msg
             if len(self._recent) > 64:
@@ -126,14 +219,16 @@ class WsDualModeLLM:
                 perf.perf_event(
                     "llm.cancel.done",
                     request_id=rid,
-                    transport="ws",
+                    transport=self._transport_name,
                     done_ms=round((time.perf_counter() - info["t_cancel"]) * 1000.0, 1),
-                    cancelled=bool(msg.get("cancelled")),
+                    cancelled=True,
                     engine_stopped=bool(msg.get("engine_stopped")),
-                    finish=msg.get("finish"),
+                    finish="error",
                     **self._trace_fields(info),
                 )
             self._active.pop(rid, None)
+            return
+        # any other frame (token) passes through to the queue in _read_loop
 
     async def _read_loop(self) -> None:
         ws = self._ws
@@ -166,13 +261,46 @@ class WsDualModeLLM:
                         fut.set_result({"type": "error", "text": "ws connection closed"})
                 self._active.pop(rid, None)
 
-    async def _start(self, messages: list[dict], params: dict) -> tuple[str, asyncio.Queue]:
+    @staticmethod
+    def _msg_hash(msg: dict[str, Any]) -> str:
+        try:
+            blob = json.dumps(msg, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except Exception:  # noqa: BLE001
+            blob = str(msg)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+    async def _start(self, messages: list[dict], params: dict, *, force_sync: bool = False) -> tuple[str, asyncio.Queue]:
         await self._ensure()
         rid = uuid.uuid4().hex
         q: asyncio.Queue = asyncio.Queue()
-        frame: dict[str, Any] = {"type": "gen", "rid": rid, "messages": messages, **params}
-        if self.session_id:
-            frame["session_id"] = self.session_id
+        frame: dict[str, Any] = {"type": "gen", "rid": rid, **params}
+        sid = self.session_id
+        if sid:
+            frame["session_id"] = sid
+        pending: dict[str, Any] | None = None
+        if self._stateful and sid:
+            # P1-1: incremental context — send only the suffix appended since the server's known prefix,
+            # or a full sync when the prefix diverged (compaction/rollover/reconnect/new request).
+            hashes = [self._msg_hash(m) for m in messages]
+            track = self._session_track.get(sid)
+            prefix = (track or {}).get("hashes") or []
+            can_append = (
+                not force_sync
+                and track is not None
+                and len(hashes) >= len(prefix)
+                and hashes[: len(prefix)] == prefix
+            )
+            if can_append:
+                suffix = messages[len(prefix):]
+                frame["base_version"] = int(track.get("version", 0))
+                if suffix:
+                    frame["append"] = suffix
+                pending = {"sid": sid, "hashes": hashes, "mode": "append"}
+            else:
+                frame["sync"] = messages
+                pending = {"sid": sid, "hashes": hashes, "mode": "sync"}
+        else:
+            frame["messages"] = messages
         ctx = perf.current_trace()
         if ctx.get("turn_id"):
             frame["turn_id"] = ctx["turn_id"]
@@ -189,28 +317,85 @@ class WsDualModeLLM:
             "trace": ctx,
         }
         self._queues[rid] = q
+        if pending is not None:
+            self._pending_session[rid] = pending
         try:
             await self._ws.send(payload)
         except Exception:  # noqa: BLE001
             # connection died between ensure and send: one reconnect attempt
             self._queues.pop(rid, None)
+            self._pending_session.pop(rid, None)
             await self._reconnect()
             self._queues[rid] = q
+            if pending is not None:
+                self._pending_session[rid] = pending
             await self._ws.send(payload)
         return rid, q
+
+    async def _send_control(self, kind: str, rid: str) -> bool:
+        """Send a control frame (cancel / pause / resume) for one request id."""
+        try:
+            if self._ws is not None:
+                await asyncio.shield(self._ws.send(json.dumps({"type": kind, "rid": rid})))
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     async def _send_cancel(self, rid: str) -> bool:
         info = self._active.get(rid)
         if info is not None and info.get("t_cancel") is None:
             info["t_cancel"] = time.perf_counter()
-        try:
-            if self._ws is not None:
-                await asyncio.shield(self._ws.send(json.dumps({"type": "cancel", "rid": rid})))
-                perf.perf_event("llm.cancel.sent", request_id=rid, transport="ws", **self._trace_fields(info))
-                return True
-        except Exception:  # noqa: BLE001
-            pass
-        return False
+        ok = await self._send_control("cancel", rid)
+        if ok:
+            perf.perf_event("llm.cancel.sent", request_id=rid, transport=self._transport_name, **self._trace_fields(info))
+        return ok
+
+    async def pause_active(self, reason: str = "") -> list[str]:
+        """P1-2: pause every in-flight generation at the next engine window, keeping partial text.
+
+        Server replies `state PAUSE_ACK` (control received) then `done paused=true
+        engine_stopped=true` (engine actually stopped; partial buffered server-side). The
+        stream stays open; call `resume_active()` to continue or `cancel_active()` to drop.
+        """
+        rids = [rid for rid in list(self._active) if rid in self._queues]
+        for rid in rids:
+            info = self._active.get(rid)
+            if info is not None:
+                info["self_pause"] = True
+                info["resume_requested"] = False
+                info["pause_reason"] = reason
+                if info.get("t_pause") is None:
+                    info["t_pause"] = time.perf_counter()
+            perf.perf_event("llm.pause.sent", request_id=rid, transport=self._transport_name,
+                            reason=reason, **self._trace_fields(info))
+            await self._send_control("pause", rid)
+        return rids
+
+    async def resume_active(self, rid: str | None = None) -> list[str]:
+        """P1-2: resume a paused generation on the same rid (continues partial or reruns)."""
+        if rid is not None:
+            targets = [rid] if rid in self._active else []
+        else:
+            targets = [r for r, i in list(self._active.items())
+                       if i.get("paused") or i.get("self_pause") or i.get("resume_requested")]
+        sent: list[str] = []
+        for r in targets:
+            info = self._active.get(r)
+            if info is None:
+                continue
+            if info.get("paused"):
+                info["paused"] = False
+                info["self_pause"] = False
+                if await self._send_control("resume", r):
+                    sent.append(r)
+                    perf.perf_event("llm.pause.resume", request_id=r, transport=self._transport_name,
+                                    **self._trace_fields(info))
+            else:
+                # pause done not seen yet: send resume as soon as the server confirms paused
+                info["resume_requested"] = True
+                sent.append(r)
+        return sent
 
     async def cancel_active(self, reason: str = "") -> list[str]:
         """Send in-band cancel for every in-flight generation on this connection.
@@ -340,7 +525,7 @@ class WsDualModeLLM:
             wire, stats = await attempt()
         self.last_image_stats = dict(stats)
         if stats.get("images"):
-            perf.perf_event("image.transfer", transport="ws", **stats)
+            perf.perf_event("image.transfer", transport=self._transport_name, **stats)
         return wire, stats
 
     def _transfer_fields(self) -> dict[str, Any]:
@@ -364,9 +549,10 @@ class WsDualModeLLM:
         label: str,
     ) -> tuple[str, asyncio.Queue]:
         """Server image cache lost keys (eviction/restart): resend them and retry the gen once."""
-        perf.perf_event("llm.request.end", request_id=rid, transport="ws", call=call, status="retry", error="missing_images")
-        perf.perf_event("image.cache.miss", request_id=rid, transport="ws", call=call, missing=len(missing))
+        perf.perf_event("llm.request.end", request_id=rid, transport=self._transport_name, call=call, status="retry", error="missing_images")
+        perf.perf_event("image.cache.miss", request_id=rid, transport=self._transport_name, call=call, missing=len(missing))
         self._queues.pop(rid, None)
+        self._pending_session.pop(rid, None)
         old_info = self._active.pop(rid, None)
         if old_info:
             for key_f in ("ack", "done"):
@@ -380,11 +566,36 @@ class WsDualModeLLM:
         wire, _stats = await self._prepare_and_upload(original_messages)
         new_rid, new_q = await self._start(wire, params)
         perf.perf_event(
-            "llm.request.start", request_id=new_rid, transport="ws", call=call,
+            "llm.request.start", request_id=new_rid, transport=self._transport_name, call=call,
             messages=len(wire), max_tokens=params.get("max_tokens"), stream=True, image_retry=True,
             **self._transfer_fields(),
         )
         print(f"[WS {label}] image cache miss ({len(missing)} keys) -> re-uploaded and retried rid={new_rid[:8]}", flush=True)
+        return new_rid, new_q
+
+    async def _session_resync_start(
+        self, *, rid: str, wire_messages: list[dict], params: dict[str, Any], call: str, label: str
+    ) -> tuple[str, asyncio.Queue]:
+        """Server lost the session or versions diverged: drop local view and resend full context once."""
+        perf.perf_event("llm.request.end", request_id=rid, transport=self._transport_name, call=call,
+                        status="retry", error="session_resync")
+        perf.perf_event("llm.session.resync", request_id=rid, transport=self._transport_name, call=call)
+        self._queues.pop(rid, None)
+        self._pending_session.pop(rid, None)
+        old_info = self._active.pop(rid, None)
+        if old_info:
+            for key_f in ("ack", "done"):
+                fut = old_info.get(key_f)
+                if fut is not None and not fut.done():
+                    fut.set_result({"type": "error", "text": "session_resync_retry"})
+        self._session_track.pop(self.session_id, None)
+        new_rid, new_q = await self._start(wire_messages, params, force_sync=True)
+        perf.perf_event(
+            "llm.request.start", request_id=new_rid, transport=self._transport_name, call=call,
+            messages=len(wire_messages), max_tokens=params.get("max_tokens"), stream=True,
+            session_resync=True, **self._transfer_fields(),
+        )
+        print(f"[WS {label}] session state conflict -> resynced full context rid={new_rid[:8]}", flush=True)
         return new_rid, new_q
 
     def _fast_params(self) -> dict[str, Any]:
@@ -408,12 +619,13 @@ class WsDualModeLLM:
         wire_messages, _img_stats = await self._prepare_and_upload(original_messages)
         rid, q = await self._start(wire_messages, params)
         perf.perf_event(
-            "llm.request.start", request_id=rid, transport="ws", call="fast",
+            "llm.request.start", request_id=rid, transport=self._transport_name, call="fast",
             messages=len(wire_messages), max_tokens=params.get("max_tokens"), stream=True,
             **self._transfer_fields(),
         )
         finished = False
         image_retry = False
+        session_retry = False
         try:
             while True:
                 m = await q.get()
@@ -422,11 +634,14 @@ class WsDualModeLLM:
                     if self.last_ttft_ms is None:
                         self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                         perf.perf_event(
-                            "llm.first_token", request_id=rid, transport="ws", call="fast",
+                            "llm.first_token", request_id=rid, transport=self._transport_name, call="fast",
                             ttft_ms=round(self.last_ttft_ms, 1),
                         )
                     yield m.get("text", "")
                 elif t == "done":
+                    if m.get("paused") and not m.get("cancelled"):
+                        # paused: server kept partial text; keep waiting for resumed tokens on this rid
+                        continue
                     finished = True
                     self.last_usage = m.get("usage") or {}
                     usage = self.last_usage if isinstance(self.last_usage, dict) else {}
@@ -435,7 +650,7 @@ class WsDualModeLLM:
                     self.last_vision_stats = dict(vision_info)
                     cancelled = bool(m.get("cancelled"))
                     perf.perf_event(
-                        "llm.request.end", request_id=rid, transport="ws", call="fast",
+                        "llm.request.end", request_id=rid, transport=self._transport_name, call="fast",
                         status="cancelled" if cancelled else "ok",
                         total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         ttft_ms=round(self.last_ttft_ms, 1) if self.last_ttft_ms is not None else None,
@@ -461,9 +676,15 @@ class WsDualModeLLM:
                             label="fast",
                         )
                         continue
+                    if m.get("code") in ("version_conflict", "unknown_session") and self._stateful and not session_retry:
+                        session_retry = True
+                        rid, q = await self._session_resync_start(
+                            rid=rid, wire_messages=wire_messages, params=params, call="fast", label="fast",
+                        )
+                        continue
                     finished = True
                     perf.perf_event(
-                        "llm.request.end", request_id=rid, transport="ws", call="fast",
+                        "llm.request.end", request_id=rid, transport=self._transport_name, call="fast",
                         status="error", total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         error=str(m.get("text", ""))[:80],
                     )
@@ -513,7 +734,7 @@ class WsDualModeLLM:
         wire_messages, _img_stats = await self._prepare_and_upload(original_messages)
         rid, q = await self._start(wire_messages, params)
         perf.perf_event(
-            "llm.request.start", request_id=rid, transport="ws", call="reflect",
+            "llm.request.start", request_id=rid, transport=self._transport_name, call="reflect",
             reflect_mode=reflect_mode, messages=len(wire_messages), max_tokens=params.get("max_tokens"), stream=True,
             **self._transfer_fields(),
         )
@@ -521,6 +742,7 @@ class WsDualModeLLM:
         reasoning: list[str] = []
         finished = False
         image_retry = False
+        session_retry = False
         try:
             while True:
                 m = await q.get()
@@ -528,6 +750,8 @@ class WsDualModeLLM:
                 if t == "token":
                     (reasoning if m.get("kind") == "reasoning" else content).append(m.get("text", ""))
                 elif t == "done":
+                    if m.get("paused") and not m.get("cancelled"):
+                        continue
                     finished = True
                     self.last_usage = m.get("usage") or {}
                     cancelled = bool(m.get("cancelled"))
@@ -536,7 +760,7 @@ class WsDualModeLLM:
                     vision_info = m.get("vision") if isinstance(m.get("vision"), dict) else {}
                     self.last_vision_stats = dict(vision_info)
                     perf.perf_event(
-                        "llm.request.end", request_id=rid, transport="ws", call="reflect",
+                        "llm.request.end", request_id=rid, transport=self._transport_name, call="reflect",
                         reflect_mode=reflect_mode,
                         status="cancelled" if cancelled else "ok",
                         total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
@@ -562,9 +786,15 @@ class WsDualModeLLM:
                             label="reflect",
                         )
                         continue
+                    if m.get("code") in ("version_conflict", "unknown_session") and self._stateful and not session_retry:
+                        session_retry = True
+                        rid, q = await self._session_resync_start(
+                            rid=rid, wire_messages=wire_messages, params=params, call="reflect", label="reflect",
+                        )
+                        continue
                     finished = True
                     perf.perf_event(
-                        "llm.request.end", request_id=rid, transport="ws", call="reflect",
+                        "llm.request.end", request_id=rid, transport=self._transport_name, call="reflect",
                         reflect_mode=reflect_mode,
                         status="error", total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         error=str(m.get("text", ""))[:80],

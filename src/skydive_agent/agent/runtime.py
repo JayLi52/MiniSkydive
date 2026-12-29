@@ -82,7 +82,7 @@ class SkyDiveRuntime:
         self._owns_asr = asr is None
         if llm is not None:
             self.llm: DualModeLLM = llm
-        elif self.cfg.llm.transport == "ws":
+        elif self.cfg.llm.transport in ("ws", "ws_session"):
             from ..llm.ws_client import WsDualModeLLM
             self.llm = WsDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
         else:

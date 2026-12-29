@@ -127,3 +127,36 @@ def test_perf_endpoints(tmp_path):
             assert data["image_cache"]["transport_hit_pct"] == 50.0
     finally:
         perf.set_logger(prev)
+
+
+def test_build_perf_summary_p2_experience_and_routing_counts():
+    base = _sample_events()
+    extra = [
+        {"mono": 1100.0, "kind": "intent.predict", "intent": "open_app", "confidence": 0.95},
+        {"mono": 1101.0, "kind": "intent.predict", "intent": "open_pending", "confidence": 0.72},
+        {"mono": 1102.0, "kind": "intent.predict", "intent": "blocked_destructive", "confidence": 1.0},
+        {"mono": 1103.0, "kind": "speculative.start", "intent": "open_pending"},
+        {"mono": 1104.0, "kind": "speculative.skip", "reason": "destructive_partial"},
+        {"mono": 1105.0, "kind": "speculative.skip", "reason": "duplicate_partial"},
+        {"mono": 1106.0, "kind": "speculative.end", "status": "early_acted"},
+        {"mono": 1107.0, "kind": "speculative.end", "status": "early_noop"},
+        {"mono": 1108.0, "kind": "llm.route.load", "ttft_ms": 2600.0, "threshold_ms": 2500.0},
+        {"mono": 1109.0, "kind": "llm.route.recover"},
+        {"mono": 1110.0, "kind": "llm.fallback", "direct": True, "reason": "primary_overloaded"},
+        {"mono": 1111.0, "kind": "llm.fallback", "reason": "ConnectionRefusedError"},
+        {"mono": 1112.0, "kind": "reflect.image_skipped", "diff_ratio": 0.0},
+    ]
+    summary = build_perf_summary(base + extra, limit=100)
+    p2 = summary["p2"]
+    assert p2["speculative"] == {
+        "started": 1, "queued": 0, "skipped_destructive": 1,
+        "deduped": 1, "acted": 1, "noop": 1,
+    }
+    assert p2["intent_counts"]["open_app"] == 1 and p2["intent_counts"]["blocked_destructive"] == 1
+    assert p2["routing"] == {"load_switches": 1, "recoveries": 1, "fallbacks_direct": 1, "fallbacks_error": 1}
+    assert p2["reflect_image_skipped"] == 1
+    # Existing sample without P2 events still has zeroed p2 block and renders HTML hook
+    plain = build_perf_summary(base, limit=100)
+    assert plain["p2"]["speculative"]["started"] == 0 and plain["p2"]["routing"]["load_switches"] == 0
+    from skydive_agent.api.perf_dashboard import PERF_HTML
+    assert "P2 体验优化与动态路由" in PERF_HTML and "p2cards" in PERF_HTML

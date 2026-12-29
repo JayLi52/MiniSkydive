@@ -369,6 +369,34 @@ def build_perf_summary(
             "completion_tokens_mean": round(sum(_int(r.get("completion_tokens")) for r in rows) / len(rows), 1) if rows else None,
         }
 
+    # P2 experience optimizations & dynamic routing observability
+    def _count_kind(kind: str, pred=None) -> int:
+        return sum(1 for r in events if r.get("kind") == kind and (pred is None or pred(r)))
+
+    intent_counts: dict[str, int] = {}
+    for r in events:
+        if r.get("kind") == "intent.predict":
+            key = str(r.get("intent") or "unknown")
+            intent_counts[key] = intent_counts.get(key, 0) + 1
+    p2_summary = {
+        "speculative": {
+            "started": _count_kind("speculative.start"),
+            "queued": _count_kind("speculative.queued"),
+            "skipped_destructive": _count_kind("speculative.skip", lambda r: r.get("reason") == "destructive_partial"),
+            "deduped": _count_kind("speculative.skip", lambda r: r.get("reason") == "duplicate_partial"),
+            "acted": _count_kind("speculative.end", lambda r: r.get("status") == "early_acted"),
+            "noop": _count_kind("speculative.end", lambda r: r.get("status") == "early_noop"),
+        },
+        "intent_counts": intent_counts,
+        "routing": {
+            "load_switches": _count_kind("llm.route.load"),
+            "recoveries": _count_kind("llm.route.recover"),
+            "fallbacks_direct": _count_kind("llm.fallback", lambda r: bool(r.get("direct"))),
+            "fallbacks_error": _count_kind("llm.fallback", lambda r: not r.get("direct")),
+        },
+        "reflect_image_skipped": _count_kind("reflect.image_skipped"),
+    }
+
     # Slowest requests + diagnosis
     slow_rows = sorted(llm_ends, key=lambda r: _num(r.get("total_ms")) or 0.0, reverse=True)[:10]
     slow_requests = [{
@@ -435,6 +463,7 @@ def build_perf_summary(
         "vision_cache": vision_summary,
         "interrupt": interrupt_summary,
         "reflect": {"n": len(refl_all), "by_mode": refl_by_mode},
+        "p2": p2_summary,
         "last_task": task,
         "waterfall": waterfall,
         "slow_requests": slow_requests,
@@ -488,6 +517,7 @@ PERF_HTML = """<!doctype html>
   <section><h2>图片传输 / 视觉特征 / KV Cache（分开统计）</h2><div class="cards" id="imgcards"></div><div class="scroll"><table id="imgt"></table></div></section>
   <section><h2>最近慢请求及原因</h2><div class="scroll"><table id="slow"></table></div></section>
   <section><h2>打断与 Reflect</h2><div class="cards" id="mixcards"></div><div class="scroll"><table id="refl"></table></div></section>
+  <section><h2>P2 体验优化与动态路由</h2><div class="cards" id="p2cards"></div><div class="scroll"><table id="p2intent"></table></div></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -574,6 +604,15 @@ async function load(){
     card('ASR 估算费用 元',fmt((d.estimates||{}).asr_cost_cny_est,5)),
   ].join('');
   table('refl',['mode','n','elapsed P50/P95','KV hit %','completion mean'],['lightweight','full'].map(k=>{const m=reflm[k]||{}; return {mode:k,n:m.n||0,'elapsed P50/P95':`${fmt(m.elapsed_ms&&m.elapsed_ms.p50)} / ${fmt(m.elapsed_ms&&m.elapsed_ms.p95)}`,'KV hit %':fmt(m.kv_hit_pct),'completion mean':fmt(m.completion_tokens_mean)};}));
+  const p2=d.p2||{}, sp=p2.speculative||{}, rt=p2.routing||{};
+  $('p2cards').innerHTML=[
+    card('推测执行 start / acted / noop',`${sp.started||0} / ${sp.acted||0} / ${sp.noop||0}`),
+    card('推测跳过 destructive / 去重',`${sp.skipped_destructive||0} / ${sp.deduped||0}`),
+    card('动态选模 load / recover',`${rt.load_switches||0} / ${rt.recoveries||0}`),
+    card('Fallback direct / error',`${rt.fallbacks_direct||0} / ${rt.fallbacks_error||0}`),
+    card('Reflect 跳过未变化图',p2.reflect_image_skipped||0),
+  ].join('');
+  table('p2intent',['intent','count'],Object.entries(p2.intent_counts||{}).sort((a,b)=>b[1]-a[1]).map(([k,v])=>({intent:k,count:v})));
 }
 $('refresh').onclick=load; load().catch(e=>{$('meta').textContent='加载失败: '+e;});
 </script>

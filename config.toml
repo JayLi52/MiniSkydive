@@ -19,6 +19,12 @@ timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 8192
 reflect_reasoning_effort = "high"
+# P2 multi-model routing: cloud HTTP fallback when the primary WS endpoint is unreachable/fails.
+# The fallback key resolves SKYDIVE_FALLBACK_API_TOKEN or (for dashscope) DASHSCOPE_API_KEY.
+# cooldown_s: after a primary failure route directly to fallback for this many seconds (0 disables).
+fallback_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+fallback_model = "qwen4-max"
+fallback_cooldown_s = 30.0
 # Sampling temperatures for OpenAI-compatible HTTP VLMs. Set to -1 to omit `temperature` from requests
 # (for models that require a fixed temperature). Temperature-related HTTP 400s also auto-omit and retry once.
 # action_temperature = 0.1

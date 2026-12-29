@@ -62,9 +62,11 @@ class LLMConfig:
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
+    api_key_ignore_env: bool = False  # when True, api_key() never falls back to shared env tokens (used for cloud fallback clients)
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""
+    fallback_cooldown_s: float = 30.0  # after a primary WS failure, route directly to fallback for this many seconds (0 disables)
     timeout_s: float = 60.0
     action_max_tokens: int = 768
     reflect_max_tokens: int = 6144
@@ -85,6 +87,8 @@ class LLMConfig:
             cleaned = sanitize_api_token(self.api_key_value)
             if cleaned:
                 return cleaned
+        if self.api_key_ignore_env:
+            return None
         for env_name in (
             self.api_key_env,
             "SKYDIVE_LLM_API_KEY",
@@ -93,6 +97,23 @@ class LLMConfig:
             "OPENAI_API_KEY",
         ):
             if env_name and (val := os.environ.get(env_name)):
+                if cleaned := sanitize_api_token(val):
+                    return cleaned
+        return None
+
+    def fallback_api_key(self) -> str | None:
+        """API key for the cloud fallback endpoint (explicit value, env, or DASHSCOPE_API_KEY for Bailian)."""
+        if self.fallback_api_key_value:
+            cleaned = sanitize_api_token(self.fallback_api_key_value)
+            if cleaned:
+                return cleaned
+        for env_name in ("SKYDIVE_FALLBACK_API_TOKEN", "SKYDIVE_FALLBACK_API_KEY"):
+            if val := os.environ.get(env_name):
+                if cleaned := sanitize_api_token(val):
+                    return cleaned
+        fb = (self.fallback_base_url or "").lower()
+        if "dashscope" in fb or "aliyuncs.com" in fb:
+            if val := os.environ.get("DASHSCOPE_API_KEY"):
                 if cleaned := sanitize_api_token(val):
                     return cleaned
         return None
@@ -329,6 +350,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.fallback_model = v
     if v := (os.environ.get("SKYDIVE_FALLBACK_API_TOKEN") or os.environ.get("SKYDIVE_FALLBACK_API_KEY")):
         cfg.llm.fallback_api_key_value = v
+    if v := os.environ.get("SKYDIVE_FALLBACK_COOLDOWN_S"):
+        try:
+            cfg.llm.fallback_cooldown_s = float(v)
+        except ValueError:
+            pass
     for env_key, attr in (("SKYDIVE_ACTION_TEMPERATURE", "action_temperature"), ("SKYDIVE_REFLECT_TEMPERATURE", "reflect_temperature")):
         raw_temp = os.environ.get(env_key)
         if raw_temp is not None and raw_temp.strip():

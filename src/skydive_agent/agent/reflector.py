@@ -37,6 +37,8 @@ def parse_reflection_json(raw: str) -> ReflectionDecision:
         obj["should_continue"] = obj.pop("need_continue")
     if "next_step" in obj and "next_action_plan" not in obj:
         obj["next_action_plan"] = obj.pop("next_step")
+    if "next_action_plan" in obj and obj["next_action_plan"] is None:
+        obj["next_action_plan"] = ""
     return ReflectionDecision.model_validate(obj)
 
 

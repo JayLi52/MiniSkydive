@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import json
 import time
@@ -59,10 +60,141 @@ class WsDualModeLLM:
         self._uploaded_images: set[str] = set()
         self.last_image_stats: dict[str, Any] = {}
         self.last_gen_bytes: int | None = None
+        # P2 multi-model routing: optional HTTP cloud fallback when the primary WS endpoint fails
+        self._fallback: Any = None
+        self._primary_down_until: float = 0.0
+        self.last_route: str = "primary"
+        self.last_fallback_reason: str | None = None
 
     def for_session(self, session_id: str) -> "WsDualModeLLM":
         self.session_id = session_id
         return self
+
+    # ------------------------------------------------------------------ P2 cloud fallback routing
+    def _fallback_url(self) -> str:
+        fb = (getattr(self.cfg, "fallback_base_url", "") or "").strip().rstrip("/")
+        if not fb:
+            return ""
+        primary = (getattr(self.cfg, "base_url", "") or "").strip().rstrip("/")
+        if fb == primary:
+            return ""
+        if not fb.endswith("/v1"):
+            fb = f"{fb}/v1"
+        return fb
+
+    def _fallback_ready(self) -> bool:
+        return bool(self._fallback_url())
+
+    def _get_fallback(self):
+        """Lazily create the OpenAI-compatible HTTP fallback client (e.g. Bailian qwen4-max / qwen3.8-flash)."""
+        if not self._fallback_ready():
+            return None
+        if self._fallback is None:
+            from .client import UnifiedDualModeLLM
+            fb_url = self._fallback_url()
+            fb_key = self.cfg.fallback_api_key() or ""
+            fb_cfg = dataclasses.replace(
+                self.cfg,
+                base_url=fb_url,
+                model=(getattr(self.cfg, "fallback_model", "") or self.cfg.model).strip(),
+                api_key_value=fb_key,
+                api_key_cleared=False,
+                api_key_ignore_env=True,
+                transport="http",
+                fallback_base_url="",
+                fallback_model="",
+                fallback_api_key_value="",
+            )
+            self._fallback = UnifiedDualModeLLM(fb_cfg, session_id=self.session_id)
+            # cloud endpoints do not expose the local image-dedup health probe
+            self._fallback._dedup_checked = True
+            self._fallback._dedup_enabled = False
+            print(f"[WS FALLBACK] configured cloud fallback -> {fb_url} ({fb_cfg.model})", flush=True)
+        return self._fallback
+
+    def _should_use_fallback_direct(self) -> bool:
+        if not self._fallback_ready():
+            return False
+        if time.monotonic() < self._primary_down_until:
+            return True
+        return False
+
+    def _mark_primary_failure(self, call: str, exc: BaseException, *, yielded: bool = False) -> None:
+        cooldown = float(getattr(self.cfg, "fallback_cooldown_s", 30.0) or 0.0)
+        if cooldown > 0:
+            self._primary_down_until = time.monotonic() + cooldown
+        reason = f"{type(exc).__name__}: {str(exc)[:120]}"
+        self.last_route = "fallback"
+        self.last_fallback_reason = reason
+        fb_model = (self._fallback.cfg.model if self._fallback is not None
+                    else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
+        perf.perf_event(
+            "llm.fallback", call=call, from_transport=self._transport_name, to="http",
+            model=fb_model, reason=reason, cooldown_s=cooldown, yielded=yielded,
+        )
+        print(f"[WS FALLBACK] {call} primary failed ({reason}); routing to {fb_model} for {cooldown:.0f}s", flush=True)
+
+    async def _stream_fallback_fast(self, messages: list[dict[str, Any]], reason: str):
+        fb = self._get_fallback()
+        if fb is None:
+            raise RuntimeError("fallback LLM not configured")
+        self.last_route = "fallback"
+        self.last_fallback_reason = reason
+        self.last_usage = {}
+        self.last_ttft_ms = None
+        self.last_vision_stats = {}
+        t0 = time.perf_counter()
+        child = fb.for_session(self.session_id)
+        perf.perf_event("llm.fallback.start", call="fast", from_transport=self._transport_name,
+                        model=fb.cfg.model, reason=str(reason)[:160])
+        status = "ok"
+        try:
+            async for chunk in child.stream_fast_action(messages):
+                yield chunk
+        except (asyncio.CancelledError, LLMRequestCancelled):
+            status = "cancelled"
+            raise
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            self.last_usage = dict(child.last_usage or {})
+            self.last_ttft_ms = child.last_ttft_ms
+            perf.perf_event(
+                "llm.fallback.end", call="fast", from_transport=self._transport_name,
+                model=fb.cfg.model, status=status,
+                total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                ttft_ms=round(child.last_ttft_ms, 1) if child.last_ttft_ms is not None else None,
+            )
+
+    async def _reflect_fallback(self, messages: list[dict[str, Any]], lightweight: bool, reason: str) -> LLMCallResult:
+        fb = self._get_fallback()
+        if fb is None:
+            raise RuntimeError("fallback LLM not configured")
+        self.last_route = "fallback"
+        self.last_fallback_reason = reason
+        self.last_vision_stats = {}
+        t0 = time.perf_counter()
+        child = fb.for_session(self.session_id)
+        perf.perf_event("llm.fallback.start", call="reflect", from_transport=self._transport_name,
+                        model=fb.cfg.model, reason=str(reason)[:160], lightweight=bool(lightweight))
+        status = "ok"
+        try:
+            res = await child.reflect_low_thinking(messages, lightweight=lightweight)
+            self.last_usage = dict(child.last_usage or {})
+            return res
+        except (asyncio.CancelledError, LLMRequestCancelled):
+            status = "cancelled"
+            raise
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            perf.perf_event(
+                "llm.fallback.end", call="reflect", from_transport=self._transport_name,
+                model=fb.cfg.model, status=status,
+                total_ms=round((time.perf_counter() - t0) * 1000.0, 1), lightweight=bool(lightweight),
+            )
 
     async def _ensure(self) -> None:
         if self._ws is not None and getattr(self._ws, "closed", False):
@@ -615,7 +747,7 @@ class WsDualModeLLM:
             params["temperature"] = self.cfg.action_temperature
         return params
 
-    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+    async def _stream_fast_primary(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage = {}
         self.last_ttft_ms = None
         self.last_resume_first_token_ms = None
@@ -717,7 +849,45 @@ class WsDualModeLLM:
                 except Exception:  # noqa: BLE001
                     pass
 
-    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> LLMCallResult:
+    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Route to primary WS, falling back to the configured cloud HTTP model on failure."""
+        self.last_route = "primary"
+        self.last_fallback_reason = None
+        if self._should_use_fallback_direct():
+            self.last_route = "fallback"
+            self.last_fallback_reason = "primary_down_cooldown"
+            fb_model = (self._fallback.cfg.model if self._fallback is not None
+                        else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
+            perf.perf_event("llm.fallback", call="fast", from_transport=self._transport_name, to="http",
+                            model=fb_model, reason="primary_down_cooldown", direct=True)
+            async for chunk in self._stream_fallback_fast(messages, "primary_down_cooldown"):
+                yield chunk
+            return
+        yielded = False
+        inner = self._stream_fast_primary(messages)
+        try:
+            async for chunk in inner:
+                yielded = True
+                yield chunk
+            self._primary_down_until = 0.0
+        except (asyncio.CancelledError, LLMRequestCancelled):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if yielded or not self._fallback_ready():
+                raise
+            self._mark_primary_failure("fast", exc, yielded=False)
+            async for chunk in self._stream_fallback_fast(messages, self.last_fallback_reason or "primary_error"):
+                yield chunk
+        finally:
+            # Ensure early consumer break/close still runs the primary generator's cancel-in-finally.
+            aclose = getattr(inner, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _reflect_primary(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> LLMCallResult:
         t0 = time.perf_counter()
         self.last_vision_stats = {}
         reflect_mode = "lightweight" if lightweight else "full"
@@ -833,12 +1003,39 @@ class WsDualModeLLM:
             usage=self.last_usage,
         )
 
+    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> LLMCallResult:
+        """Route reflect to primary WS, falling back to the configured cloud HTTP model on failure."""
+        self.last_route = "primary"
+        self.last_fallback_reason = None
+        if self._should_use_fallback_direct():
+            self.last_route = "fallback"
+            self.last_fallback_reason = "primary_down_cooldown"
+            fb_model = (self._fallback.cfg.model if self._fallback is not None
+                        else (getattr(self.cfg, "fallback_model", "") or self.cfg.model))
+            perf.perf_event("llm.fallback", call="reflect", from_transport=self._transport_name, to="http",
+                            model=fb_model, reason="primary_down_cooldown", direct=True, lightweight=bool(lightweight))
+            return await self._reflect_fallback(messages, lightweight, "primary_down_cooldown")
+        try:
+            res = await self._reflect_primary(messages, lightweight=lightweight)
+            self._primary_down_until = 0.0
+            return res
+        except (asyncio.CancelledError, LLMRequestCancelled):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not self._fallback_ready():
+                raise
+            self._mark_primary_failure("reflect", exc)
+            return await self._reflect_fallback(messages, lightweight, self.last_fallback_reason or "primary_error")
+
     async def reflect_lightweight(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         """Prefix-sharing, no-thinking reflect (same template kwargs as fast actions)."""
         return await self.reflect_low_thinking(messages, lightweight=True)
 
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
         """Warm the conversation-cache prefix with a max_tokens=1 request over the same WS."""
+        if self._should_use_fallback_direct():
+            self.last_route = "fallback"
+            return 0.0
         t0 = time.perf_counter()
         try:
             params = {
@@ -870,6 +1067,12 @@ class WsDualModeLLM:
             except Exception:  # noqa: BLE001
                 pass
         self._ws = None
+        if self._fallback is not None:
+            try:
+                await self._fallback.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fallback = None
         for info in list(self._active.values()):
             for key in ("ack", "done"):
                 fut = info.get(key)

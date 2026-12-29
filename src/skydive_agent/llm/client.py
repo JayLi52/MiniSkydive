@@ -283,6 +283,11 @@ class UnifiedDualModeLLM:
         except ValueError:
             return False
 
+    def _is_dashscope_endpoint(self) -> bool:
+        """Bailian/DashScope compatible-mode uses top-level `enable_thinking` (not chat_template_kwargs)."""
+        u = (self.cfg.base_url or "").strip().lower()
+        return "dashscope" in u or "aliyuncs.com" in u
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -298,6 +303,8 @@ class UnifiedDualModeLLM:
             payload["temperature"] = self.cfg.action_temperature
         if self._is_deepseek_official():
             payload["thinking"] = {"type": "disabled"}
+        elif self._is_dashscope_endpoint():
+            payload["enable_thinking"] = False
         elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
@@ -322,6 +329,8 @@ class UnifiedDualModeLLM:
                 payload["temperature"] = self.cfg.reflect_temperature
             if self._is_deepseek_official():
                 payload["thinking"] = {"type": "disabled"}
+            elif self._is_dashscope_endpoint():
+                payload["enable_thinking"] = False
             elif self._supports_template_kwargs():
                 template_kwargs: dict[str, Any] = {"enable_thinking": False}
                 if self.cfg.dialect.lower() == "deepseek":
@@ -349,6 +358,8 @@ class UnifiedDualModeLLM:
                 payload["thinking"] = {"type": "enabled"}
                 if effort:
                     payload["reasoning_effort"] = effort
+        elif self._is_dashscope_endpoint():
+            payload["enable_thinking"] = True
         elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,

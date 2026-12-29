@@ -9,7 +9,7 @@ from typing import Any
 from ..actions.bash_tool import BashExecResult
 from ..context.history_store import HistoryRecallResult
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, LLMCallResult
+from ..llm.client import DualModeLLM, LLMCallResult, LLMRequestCancelled
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 _JSON_OBJ = re.compile(r"\{.*\}", re.S)
@@ -71,6 +71,7 @@ class ReflectionReport:
 class PostActionReflector:
     def __init__(self, llm: DualModeLLM):
         self.llm = llm
+        self._barge_wait = None  # optional async callable -> bool (runtime pauses/resumes on barge-in)
 
     async def evaluate(
         self,
@@ -86,6 +87,7 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
+        lightweight: bool = False,
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -143,6 +145,7 @@ class PostActionReflector:
             frame=post_action_frame,
             extra_frames=None,
             tag_prefix=f"reflect_step_{step}",
+            lightweight=lightweight,
         )
 
     async def evaluate_with_recall(
@@ -250,6 +253,7 @@ class PostActionReflector:
         frame: ScreenFrame | None,
         extra_frames: list[ScreenFrame] | None,
         tag_prefix: str,
+        lightweight: bool = False,
     ) -> ReflectionReport:
         # Append directly onto the shared multi-turn memory -> 100% prefix hit with the preceding call!
         evicted = memory.append_user(
@@ -259,9 +263,24 @@ class PostActionReflector:
             tag=f"{tag_prefix}_prompt",
         )
         messages = memory.messages()
-        try:
-            res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
-        except BaseException:
+
+        async def _one_reflect(light: bool) -> LLMCallResult:
+            while True:
+                try:
+                    if light:
+                        fn = getattr(self.llm, "reflect_lightweight", None)
+                        if fn is not None:
+                            return await fn(messages)
+                    return await self.llm.reflect_low_thinking(messages)
+                except LLMRequestCancelled:
+                    waiter = getattr(self, "_barge_wait", None)
+                    if waiter is None:
+                        raise
+                    resumed = await waiter("reflect")
+                    if not resumed:
+                        raise RuntimeError("reflection paused without resume handler")
+
+        def _append_interrupted() -> None:
             # Preserve strict alternation, JSON protocol consistency, and 100% KV-cache prefix alignment on cancel
             interrupted_json = json.dumps(
                 {
@@ -271,24 +290,46 @@ class PostActionReflector:
                 }
             )
             memory.append_assistant(interrupted_json, tag=f"{tag_prefix}_interrupted")
-            raise
-        memory.record_usage(res.usage)
 
-        try:
-            decision = parse_reflection_json(res.content)
-        except Exception as exc:
-            if not res.content.strip() and res.reasoning_content:
-                decision = ReflectionDecision(
+        def _invalid_json_decision(raw: str, reasoning: str, exc: Exception) -> ReflectionDecision:
+            if not raw.strip() and reasoning:
+                return ReflectionDecision(
                     task_completed=False,
                     should_continue=True,
                     next_action_plan="Inspect the latest live screenshot directly and execute the immediate next action now.",
                 )
+            return ReflectionDecision(
+                task_completed=False,
+                should_continue=False,
+                next_action_plan=f"invalid reflection JSON: {exc}",
+            )
+
+        try:
+            res: LLMCallResult = await _one_reflect(lightweight)
+            memory.record_usage(res.usage)
+        except BaseException:
+            _append_interrupted()
+            raise
+
+        try:
+            decision = parse_reflection_json(res.content)
+        except Exception as exc:
+            if not lightweight:
+                decision = _invalid_json_decision(res.content, res.reasoning_content, exc)
             else:
-                decision = ReflectionDecision(
-                    task_completed=False,
-                    should_continue=False,
-                    next_action_plan=f"invalid reflection JSON: {exc}",
-                )
+                # Lightweight reflect shares the fast-action template prefix (no thinking / no JSON response_format
+                # system-prompt rewrite) and can rarely emit prose/fences; fall back once to the full reflect on
+                # the exact same messages (KV cold but reliable), then parse.
+                try:
+                    res = await _one_reflect(False)
+                    memory.record_usage(res.usage)
+                except BaseException:
+                    _append_interrupted()
+                    raise
+                try:
+                    decision = parse_reflection_json(res.content)
+                except Exception as exc2:
+                    decision = _invalid_json_decision(res.content, res.reasoning_content, exc2)
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = res.content.strip() or decision.model_dump_json()

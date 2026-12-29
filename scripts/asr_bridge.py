@@ -1,15 +1,19 @@
-"""asr_bridge.py — MiniSkydive 流式 ASR ↔ 百炼 Qwen-Audio-3.1 实时识别 + 动态热词积累。
+"""asr_bridge.py — MiniSkydive 流式 ASR ↔ 百炼实时识别桥接（Fun-ASR / Qwen3-ASR）+ 热词/上下文。
 
-MiniSkydive 的 WebSocketStreamingASR 协议：连 ws://host:port?model=&sample_rate=&language=，
-发 PCM16 二进制块 + {"type":"eof"}，收 {"text":..., "is_final":...}。
+协议（与 MiniSkydive WebSocketStreamingASR / WebSocketLiveASRStream 兼容）：
+  连接：ws://127.0.0.1:8090/?model=...&sample_rate=16000（一条连接 = 一段语音 = 一个云端会话）
+  上行：PCM16 二进制帧… + {"type":"eof"}
+  下行：{"text": "...", "is_final": false/true} / {"error": "..."}
 
-本桥接层：
-  · 把 MiniSkydive 的 PCM 流转发给百炼 client.audio.realtime（append_audio）；
-  · 把百炼 audio_transcription 增量/完成事件翻成 {text,is_final} 实时回传；
-  · 不强制语种（中英混说自动），热词从动态积累库注入 transcription_params；
-  · 每次最终转写后启发式抽词入库（英文/中英混合/专名），越用越准。
+模型路由（SKYDIVE_ASR_MODEL，默认 fun-asr-realtime）：
+  · fun-asr-* / paraformer-* / qwen-audio-*：client.audio.asr.recognize（run-task 双工流式），
+    支持 context 上下文增强（动态热词库注入，≤400 字，≤5 条）、language_hints、ITN/标点、强抗噪。
+  · 其他（qwen3-asr-flash-realtime 等）：client.audio.realtime（realtime 会话，兼容旧行为）。
 
-运行: DASHSCOPE_API_KEY=... .venv/bin/python scripts/asr_bridge.py [port]
+环境：DASHSCOPE_API_KEY（必选）、SKYDIVE_ASR_MODEL、SKYDIVE_ASR_REGION（默认 cn-beijing）、
+      SKYDIVE_ASR_WORKSPACE（可选）、SKYDIVE_ASR_LANGUAGE（可选 language_hints）、
+      SKYDIVE_ASR_HOTWORDS（默认 1：Fun-ASR context 注入）、
+      SKYDIVE_ASR_MAX_SENTENCE_SILENCE（默认 5000ms，避免在 MiniSkydive 自己 VAD 切段前被云端断句）
 """
 from __future__ import annotations
 
@@ -23,16 +27,17 @@ import sys
 import threading
 import time
 
-import websockets
 import dashscope
+import websockets
 
-MODEL = os.environ.get("SKYDIVE_ASR_MODEL", "qwen3-asr-flash-realtime")
+MODEL = os.environ.get("SKYDIVE_ASR_MODEL", "fun-asr-realtime")
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("SKYDIVE_ASR_BRIDGE_PORT", "8090"))
 API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
 REGION = os.environ.get("SKYDIVE_ASR_REGION", "cn-beijing")
 WORKSPACE = os.environ.get("SKYDIVE_ASR_WORKSPACE", "")
-SILENCE_MS = int(os.environ.get("SKYDIVE_ASR_SILENCE_MS", "500"))
-HOTWORDS_ON = os.environ.get("SKYDIVE_ASR_HOTWORDS", "0") == "1"
+LANGUAGE = os.environ.get("SKYDIVE_ASR_LANGUAGE", "").strip()
+MAX_SENTENCE_SILENCE = int(os.environ.get("SKYDIVE_ASR_MAX_SENTENCE_SILENCE", "5000") or 5000)
+HOTWORDS_ON = os.environ.get("SKYDIVE_ASR_HOTWORDS", "1") == "1"
 DB_PATH = os.path.expanduser("~/Library/Application Support/Skydive-Agent/hotwords.db")
 
 _STOP = set("的 是 我 你 他 她 然后 这个 那个 就是 可以 一个 我们 你们 什么 怎么 因为 所以 但是 而且 如果 现在 今天 明天 昨天 一下 一些 这样 那样 知道 觉得 应该 需要".split())
@@ -80,69 +85,217 @@ class HotwordStore:
 STORE = HotwordStore(DB_PATH)
 
 
-def _run_recognition(pcm_q: queue.Queue, out: asyncio.Queue, loop, hotwords: list[str]):
+def _make_client() -> dashscope.Client:
+    kw = {"api_key": API_KEY, "region": REGION}
+    if WORKSPACE:
+        kw["workspace"] = WORKSPACE
+    return dashscope.Client(**kw)
+
+
+def _fun_asr_family() -> bool:
+    m = MODEL.lower()
+    return m.startswith(("fun-asr", "paraformer", "qwen-audio"))
+
+
+def _context_messages(hotwords: list[str]) -> list[dict] | None:
+    """Fun-ASR context（RAG 热词/上下文）：user input_text 消息总长 ≤400 字，最多 5 条。"""
+    if not HOTWORDS_ON or not hotwords:
+        return None
+    parts: list[str] = []
+    used = 0
+    for term in hotwords:
+        t = term.strip()
+        if not t:
+            continue
+        if used + len(t) + 1 > 380:
+            break
+        parts.append(t)
+        used += len(t) + 1
+    if not parts:
+        return None
+    return [{"role": "user", "content": [{"type": "input_text", "text": " ".join(parts)}]}]
+
+
+def _run_fun_asr(pcm_q: "queue.Queue[bytes | None]", emit, hotwords: list[str]) -> None:
+    """Fun-ASR / Qwen-Audio-Streaming duplex session（一个桥接连接 = 一个云端会话）。
+
+    内置一次透明重试：若云端连接在 final 前异常断开（偶发 APIConnectionError），
+    用已缓冲的同一段音频在新会话里重放（不丢失任何已发音频）。
+    """
+    low = MODEL.lower()
+    params: dict = {}
+    if low.startswith(("fun-asr", "paraformer")):
+        params["max_sentence_silence"] = MAX_SENTENCE_SILENCE
+        if LANGUAGE:
+            params["language_hints"] = [LANGUAGE]
+    # 上下文（RAG 热词）仅 fun-asr-realtime 支持（input.context）
+    ctx = _context_messages(hotwords) if low.startswith("fun-asr") else None
+    inp = {"context": ctx} if ctx else None
+
+    audio_buf = bytearray()
+    buf_lock = threading.Lock()
+    stop_flag = threading.Event()
+
+    def reader():
+        while True:
+            item = pcm_q.get()
+            if item is None:
+                stop_flag.set()
+                return
+            with buf_lock:
+                audio_buf.extend(item)
+
+    threading.Thread(target=reader, daemon=True).start()
+    client = _make_client()
+    for attempt in range(2):
+        st = {"t_stop": None, "partials": 0, "first_ms": None, "final": False}
+        err: Exception | None = None
+        t_conn = time.monotonic()
+        rec = client.audio.asr.recognize(
+            model=MODEL, format="pcm", sample_rate=16000, parameters=params, input=inp,
+        )
+        try:
+            with rec:
+                def sender():
+                    sent = 0
+                    while True:
+                        with buf_lock:
+                            avail = len(audio_buf) - sent
+                            chunk = bytes(audio_buf[sent : sent + min(6400, avail)]) if avail > 0 else None
+                        if chunk:
+                            try:
+                                rec.send_audio_frame(chunk)
+                            except Exception:  # noqa: BLE001
+                                return
+                            sent += len(chunk)
+                            continue
+                        if stop_flag.is_set():
+                            st["t_stop"] = time.monotonic()
+                            try:
+                                rec.stop()  # finish-task：结束输入，继续读事件到 task-finished
+                            except Exception:  # noqa: BLE001
+                                pass
+                            return
+                        time.sleep(0.01)
+
+                th = threading.Thread(target=sender, daemon=True)
+                th.start()
+                for ev in rec.events():
+                    header = ev.get("header") or {}
+                    payload = ev.get("payload") or {}
+                    if header.get("event") == "task-failed" or payload.get("status") == "FAILED" or ev.get("error"):
+                        emit({"error": str(ev)[:200]})
+                        break
+                    out = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+                    sent_obj = out.get("sentence") if isinstance(out.get("sentence"), dict) else {}
+                    text = (sent_obj.get("text") or "").strip()
+                    if text and not sent_obj.get("heartbeat"):
+                        now = time.monotonic()
+                        if st["first_ms"] is None:
+                            st["first_ms"] = round((now - t_conn) * 1000.0, 1)
+                        is_end = bool(sent_obj.get("sentence_end") or sent_obj.get("end_time") is not None)
+                        if is_end:
+                            st["final"] = True
+                            emit({"text": text, "is_final": True})
+                            STORE.add_terms(extract_terms(text))
+                            break
+                        st["partials"] += 1
+                        emit({"text": text, "is_final": False})
+                    if header.get("event") == "task-finished":
+                        break
+                try:
+                    if st["t_stop"] is None:
+                        st["t_stop"] = time.monotonic()
+                        rec.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                th.join(timeout=3)
+        except Exception as exc:  # noqa: BLE001
+            err = exc
+        if st["final"]:
+            return
+        if attempt == 0 and err is not None:
+            print(f"[asr-bridge] {MODEL} retry after early close: {type(err).__name__}: {str(err)[:120]}", flush=True)
+            continue
+        if err is not None:
+            raise err
+        break
+    print(f"[asr-bridge] {MODEL} session ended without final", flush=True)
+
+
+def _run_qwen_realtime(pcm_q: "queue.Queue[bytes | None]", emit, hotwords: list[str]) -> None:
+    """qwen3-asr-flash-realtime（realtime 协议）兼容分支。"""
+    client = _make_client()
+    with client.audio.realtime.connect(model=MODEL) as session:
+        tp: dict = {"sample_rate": 16000, "input_audio_format": "pcm"}
+        if hotwords and HOTWORDS_ON and MODEL.lower().startswith("qwen-audio"):
+            tp["hotwords"] = hotwords
+        session.update_session(
+            output_modalities=["text"],
+            enable_turn_detection=False,          # MiniSkydive 已 VAD 切段，手动提交
+            enable_input_audio_transcription=True,
+            transcription_params=tp,
+        )
+
+        def sender():
+            while True:
+                chunk = pcm_q.get()
+                if chunk is None:
+                    try:
+                        session.commit()          # Qwen-Audio 无 end_session，commit 后读至 final 再 close
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                try:
+                    session.append_audio(chunk)
+                except Exception:  # noqa: BLE001
+                    break
+
+        st = threading.Thread(target=sender, daemon=True)
+        st.start()
+        for ev in session.events():
+            t = ev.get("type", "")
+            if t.endswith("transcription.completed"):
+                text = ev.get("transcript", "") or ""
+                if text:
+                    emit({"text": text, "is_final": True})
+                    STORE.add_terms(extract_terms(text))
+                break                              # 拿到最终转写即结束，with 退出自动 close
+            elif t.endswith("transcription.text"):
+                text = (ev.get("text", "") or "") + (ev.get("stash", "") or "")
+                if text:
+                    emit({"text": text, "is_final": False})
+            elif t == "error":
+                emit({"error": str(ev.get("error", ev))[:200]})
+                break
+        st.join(timeout=5)
+
+
+def _run_recognition(pcm_q: "queue.Queue[bytes | None]", out: asyncio.Queue, loop, hotwords: list[str]):
     """工作线程：百炼实时识别（同步 SDK），事件线程安全回填 asyncio 队列。"""
     def emit(frame):
         loop.call_soon_threadsafe(out.put_nowait, frame)
-    try:
-        kw = {"api_key": API_KEY, "region": REGION}
-        if WORKSPACE:
-            kw["workspace"] = WORKSPACE
-        client = dashscope.Client(**kw)
-        with client.audio.realtime.connect(model=MODEL) as session:
-            tp = {"sample_rate": 16000, "input_audio_format": "pcm"}
-            if hotwords and HOTWORDS_ON:
-                tp["hotwords"] = hotwords
-            session.update_session(
-                output_modalities=["text"],
-                enable_turn_detection=False,          # MiniSkydive 已 VAD 切段，手动提交
-                enable_input_audio_transcription=True,
-                transcription_params=tp,
-            )
 
-            def sender():
-                while True:
-                    chunk = pcm_q.get()
-                    if chunk is None:
-                        try:
-                            session.commit()          # Qwen-Audio 无 end_session，commit 后读至 final 再 close
-                        except Exception:  # noqa: BLE001
-                            pass
-                        break
-                    try:
-                        session.append_audio(chunk)
-                    except Exception:  # noqa: BLE001
-                        break
-            st = threading.Thread(target=sender, daemon=True)
-            st.start()
-            for ev in session.events():
-                t = ev.get("type", "")
-                if t.endswith("transcription.completed"):
-                    text = ev.get("transcript", "") or ""
-                    if text:
-                        emit({"text": text, "is_final": True})
-                        STORE.add_terms(extract_terms(text))
-                    break                              # 拿到最终转写即结束，with 退出自动 close
-                elif t.endswith("transcription.text"):
-                    text = (ev.get("text", "") or "") + (ev.get("stash", "") or "")
-                    if text:
-                        emit({"text": text, "is_final": False})
-                elif t == "error":
-                    emit({"error": str(ev.get("error", ev))[:200]})
-                    break
-            st.join(timeout=5)
+    t0 = time.monotonic()
+    try:
+        if _fun_asr_family():
+            _run_fun_asr(pcm_q, emit, hotwords)
+        else:
+            _run_qwen_realtime(pcm_q, emit, hotwords)
     except Exception as e:  # noqa: BLE001
-        import traceback; traceback.print_exc()
+        import traceback
+        traceback.print_exc()
         emit({"error": str(e)[:200]})
     finally:
+        print(f"[asr-bridge] {MODEL} session closed ({(time.monotonic() - t0) * 1000:.0f}ms, hotwords={len(hotwords)})", flush=True)
         emit({"type": "_done"})
 
 
 async def _handle(ws):
     loop = asyncio.get_running_loop()
     out: asyncio.Queue = asyncio.Queue()
-    pcm_q: queue.Queue = queue.Queue()
-    hotwords = STORE.top()
+    pcm_q: "queue.Queue[bytes | None]" = queue.Queue()
+    hotwords = STORE.top() if HOTWORDS_ON else []
     threading.Thread(target=_run_recognition, args=(pcm_q, out, loop, hotwords), daemon=True).start()
 
     async def pump():
@@ -174,7 +327,9 @@ async def _handle(ws):
 
 async def main():
     async with websockets.serve(_handle, "127.0.0.1", PORT, max_size=32 * 1024 * 1024):
-        print(f"[asr-bridge] {MODEL} on ws://127.0.0.1:{PORT} (silence={SILENCE_MS}ms, hotwords={len(STORE.top())})", flush=True)
+        print(f"[asr-bridge] {MODEL} on ws://127.0.0.1:{PORT} "
+              f"(family={'asr' if _fun_asr_family() else 'realtime'}, hotwords={len(STORE.top())}, "
+              f"max_silence={MAX_SENTENCE_SILENCE}ms, lang={LANGUAGE or 'auto'})", flush=True)
         await asyncio.Future()
 
 

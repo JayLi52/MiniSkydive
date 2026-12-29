@@ -10,6 +10,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .. import telemetry as perf
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
@@ -33,6 +35,34 @@ def _is_temperature_rejection(status_code: int, body: str) -> bool:
 
 def _valid_temperature(value: float | None) -> bool:
     return value is not None and value >= 0
+
+
+def _encode_json_payload(payload: dict[str, Any]) -> bytes:
+    """Encode the request body once (same settings httpx uses for `json=payload`)."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _payload_media_stats(messages: list[dict[str, Any]]) -> tuple[int, int, int]:
+    """Return (image_count, image_data_chars, text_chars) without copying payload data."""
+    n_img = 0
+    img_chars = 0
+    text_chars = 0
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str):
+            text_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "image_url":
+                    n_img += 1
+                    iu = part.get("image_url")
+                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+                        img_chars += len(iu["url"])
+                elif part.get("type") == "text" and isinstance(part.get("text"), str):
+                    text_chars += len(part["text"])
+    return n_img, img_chars, text_chars
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -78,6 +108,10 @@ class LLMCallResult:
     elapsed_ms: float = 0.0
     ttft_ms: float | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+
+
+class LLMRequestCancelled(RuntimeError):
+    """The server cancelled an in-flight generation (barge-in / cancel_active)."""
 
 
 class DualModeLLM(Protocol):
@@ -206,7 +240,7 @@ class UnifiedDualModeLLM:
         u = (self.cfg.base_url or "").strip().lower()
         return any(h in u for h in ("api.kimi.com", "api.kimi.ai", "api.moonshot.cn", "api.moonshot.ai"))
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, request_id: str | None = None) -> dict[str, str]:
         safe_sid = sanitize_ascii_field(self.session_id) or "default"
         headers = {
             "Content-Type": "application/json",
@@ -214,6 +248,15 @@ class UnifiedDualModeLLM:
         }
         if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
+        if request_id:
+            headers["X-SkyDive-Request-Id"] = sanitize_ascii_field(request_id) or request_id
+        ctx = perf.current_trace()
+        if ctx.get("trace_id"):
+            tid = sanitize_ascii_field(str(ctx["trace_id"])) or str(ctx["trace_id"])
+            headers["X-SkyDive-Trace-Id"] = tid
+        if ctx.get("turn_id"):
+            turn = sanitize_ascii_field(str(ctx["turn_id"])) or str(ctx["turn_id"])
+            headers["X-SkyDive-Turn-Id"] = turn
         if self._is_opencode_endpoint():
             headers["x-opencode-session"] = safe_sid if safe_sid.startswith("ses_") else f"ses_{safe_sid}"
         return headers
@@ -262,7 +305,29 @@ class UnifiedDualModeLLM:
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 
-    def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def build_low_reflect_payload(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> dict[str, Any]:
+        if lightweight:
+            # Prefix-sharing reflect: same template kwargs as fast actions and NO response_format directive
+            # (which rewrites the system prompt and breaks KV-cache prefix reuse).
+            payload: dict[str, Any] = {
+                "model": self.cfg.model,
+                "messages": messages,
+                "stream": False,
+                "max_tokens": self.cfg.reflect_max_tokens,
+            }
+            if self._is_kimi_endpoint():
+                payload["reasoning_effort"] = self.cfg.fast_reasoning_effort
+                return payload
+            if _valid_temperature(self.cfg.reflect_temperature) and not self._omit_temperature:
+                payload["temperature"] = self.cfg.reflect_temperature
+            if self._is_deepseek_official():
+                payload["thinking"] = {"type": "disabled"}
+            elif self._supports_template_kwargs():
+                template_kwargs: dict[str, Any] = {"enable_thinking": False}
+                if self.cfg.dialect.lower() == "deepseek":
+                    template_kwargs["thinking_mode"] = "chat"
+                payload["chat_template_kwargs"] = template_kwargs
+            return payload
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -301,108 +366,238 @@ class UnifiedDualModeLLM:
         self.last_usage = {}
         self.last_ttft_ms = None
         t0 = time.perf_counter()
+        request_id = perf.new_request_id()
+        end_state: dict[str, Any] = {
+            "attempts": 0, "payload_stats": (0, 0, 0), "encode_ms": None,
+            "headers_ms": None, "http_status": None, "ok": False, "ended": False,
+        }
+
+        def _emit_end(status: str, *, error: str | None = None) -> None:
+            if end_state["ended"]:
+                return
+            end_state["ended"] = True
+            usage = self.last_usage if isinstance(self.last_usage, dict) else {}
+            details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+            n_img, img_chars, txt_chars = end_state["payload_stats"]
+            perf.perf_event(
+                "llm.request.end",
+                request_id=request_id,
+                transport="http",
+                call="fast",
+                status=status,
+                attempts=end_state["attempts"],
+                http_status=end_state["http_status"],
+                total_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                ttft_ms=round(self.last_ttft_ms, 1) if self.last_ttft_ms is not None else None,
+                headers_ms=round(end_state["headers_ms"], 1) if end_state["headers_ms"] is not None else None,
+                encode_ms=round(end_state["encode_ms"], 1) if end_state["encode_ms"] is not None else None,
+                images=n_img,
+                image_chars=img_chars,
+                text_chars=txt_chars,
+                prompt_tokens=usage.get("prompt_tokens") if isinstance(usage, dict) else None,
+                cached_tokens=details.get("cached_tokens") if isinstance(details, dict) else None,
+                completion_tokens=usage.get("completion_tokens") if isinstance(usage, dict) else None,
+                error=error,
+            )
 
         force_keys: set[str] | None = None
         dedup_retried = False
-        for attempt in range(3):
-            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_fast_action_payload(wire_msgs)
-            yielded_any = False
-            try:
-                async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
-                    if resp.status_code == 409 and not dedup_retried:
-                        dedup_retried = True
-                        raw_err = await resp.aread()
-                        try:
-                            missing = set(json.loads(raw_err).get("missing_keys") or [])
-                        except Exception:
-                            missing = set(self._uploaded_img_keys)
-                        self._uploaded_img_keys.difference_update(missing)
-                        force_keys = missing or set(self._uploaded_img_keys)
-                        continue
-                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+        try:
+            for attempt in range(3):
+                end_state["attempts"] = attempt + 1
+                wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+                payload = self.build_fast_action_payload(wire_msgs)
+                end_state["payload_stats"] = _payload_media_stats(wire_msgs)
+                t_enc = time.perf_counter()
+                body = _encode_json_payload(payload)
+                end_state["encode_ms"] = (time.perf_counter() - t_enc) * 1000.0
+                perf.perf_event(
+                    "llm.request.start",
+                    request_id=request_id,
+                    transport="http",
+                    call="fast",
+                    attempt=attempt + 1,
+                    payload_bytes=len(body),
+                    messages=len(wire_msgs),
+                    images=end_state["payload_stats"][0],
+                    encode_ms=round(end_state["encode_ms"], 1),
+                    stream=True,
+                    dialect=self.cfg.dialect,
+                    model=self.cfg.model,
+                    base_host=urlparse(self.cfg.base_url).hostname,
+                )
+                yielded_any = False
+                t_send = time.perf_counter()
+                try:
+                    async with self._client.stream(
+                        "POST", self._endpoint(), headers=self._headers(request_id=request_id), content=body
+                    ) as resp:
+                        end_state["http_status"] = resp.status_code
+                        end_state["headers_ms"] = (time.perf_counter() - t_send) * 1000.0
+                        if resp.status_code == 409 and not dedup_retried:
+                            dedup_retried = True
+                            raw_err = await resp.aread()
+                            try:
+                                missing = set(json.loads(raw_err).get("missing_keys") or [])
+                            except Exception:
+                                missing = set(self._uploaded_img_keys)
+                            self._uploaded_img_keys.difference_update(missing)
+                            force_keys = missing or set(self._uploaded_img_keys)
+                            continue
+                        if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                            force_keys = None
+                            continue
+                        if resp.status_code >= 400:
+                            body_err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                            if "temperature" in payload and _is_temperature_rejection(resp.status_code, body_err):
+                                self._omit_temperature = True
+                                continue
+                            raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body_err}")
+                        self._uploaded_img_keys.update(newly_sent)
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                ev = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if ev.get("error") is not None:
+                                # Normal stream completion would flush a potentially truncated action.
+                                raise RuntimeError("Fast action LLM stream error")
+                            if isinstance(ev.get("usage"), dict):
+                                self.last_usage = ev["usage"]
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            content = delta.get("content")
+                            if content:
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                    perf.perf_event(
+                                        "llm.first_token",
+                                        request_id=request_id,
+                                        transport="http",
+                                        call="fast",
+                                        ttft_ms=round(self.last_ttft_ms, 1),
+                                        headers_ms=round(end_state["headers_ms"], 1) if end_state["headers_ms"] is not None else None,
+                                    )
+                                yielded_any = True
+                                yield content
+                        end_state["ok"] = True
+                        break
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                    if not yielded_any and self._activate_fallback(type(exc).__name__):
                         force_keys = None
                         continue
-                    if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        if "temperature" in payload and _is_temperature_rejection(resp.status_code, body):
-                            self._omit_temperature = True
-                            continue
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
-                    self._uploaded_img_keys.update(newly_sent)
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            ev = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if ev.get("error") is not None:
-                            # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
-                        if isinstance(ev.get("usage"), dict):
-                            self.last_usage = ev["usage"]
-                        choices = ev.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content")
-                        if content:
-                            if self.last_ttft_ms is None:
-                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                            yielded_any = True
-                            yield content
-                    break
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if not yielded_any and self._activate_fallback(type(exc).__name__):
-                    force_keys = None
-                    continue
-                raise
+                    raise
+            _emit_end("ok" if end_state["ok"] else "exhausted")
+        except asyncio.CancelledError:
+            perf.perf_event("llm.request.cancelled", request_id=request_id, transport="http", call="fast")
+            _emit_end("cancelled")
+            raise
+        except GeneratorExit:
+            _emit_end("closed")
+            raise
+        except Exception as exc:
+            _emit_end("error", error=type(exc).__name__)
+            raise
 
-    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+    async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, lightweight: bool = False) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
+        request_id = perf.new_request_id()
+        reflect_attempts = 0
+        reflect_stats = (0, 0, 0)
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
         dedup_retried = False
-        for attempt in range(3):
-            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs)
-            try:
-                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if self._activate_fallback(type(exc).__name__):
+        try:
+            for attempt in range(3):
+                reflect_attempts = attempt + 1
+                wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+                payload = self.build_low_reflect_payload(wire_msgs, lightweight=lightweight)
+                reflect_stats = _payload_media_stats(wire_msgs)
+                t_enc = time.perf_counter()
+                body = _encode_json_payload(payload)
+                encode_ms = (time.perf_counter() - t_enc) * 1000.0
+                perf.perf_event(
+                    "llm.request.start",
+                    request_id=request_id,
+                    transport="http",
+                    call="reflect",
+                    attempt=reflect_attempts,
+                    payload_bytes=len(body),
+                    messages=len(wire_msgs),
+                    images=reflect_stats[0],
+                    encode_ms=round(encode_ms, 1),
+                    stream=False,
+                    dialect=self.cfg.dialect,
+                    model=self.cfg.model,
+                    base_host=urlparse(self.cfg.base_url).hostname,
+                )
+                try:
+                    resp = await self._client.post(
+                        self._endpoint(), headers=self._headers(request_id=request_id), content=body
+                    )
+                except asyncio.CancelledError:
+                    perf.perf_event("llm.request.cancelled", request_id=request_id, transport="http", call="reflect")
+                    raise
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                    if self._activate_fallback(type(exc).__name__):
+                        force_keys = None
+                        continue
+                    raise
+                if resp.status_code == 409 and not dedup_retried:
+                    dedup_retried = True
+                    try:
+                        missing = set(resp.json().get("missing_keys") or [])
+                    except Exception:
+                        missing = set(self._uploaded_img_keys)
+                    self._uploaded_img_keys.difference_update(missing)
+                    force_keys = missing or set(self._uploaded_img_keys)
+                    continue
+                if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                     force_keys = None
                     continue
-                raise
-            if resp.status_code == 409 and not dedup_retried:
-                dedup_retried = True
-                try:
-                    missing = set(resp.json().get("missing_keys") or [])
-                except Exception:
-                    missing = set(self._uploaded_img_keys)
-                self._uploaded_img_keys.difference_update(missing)
-                force_keys = missing or set(self._uploaded_img_keys)
-                continue
-            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
-                force_keys = None
-                continue
-            if "temperature" in payload and _is_temperature_rejection(resp.status_code, resp.text[:300]):
-                self._omit_temperature = True
-                continue
-            if resp.status_code < 400:
-                self._uploaded_img_keys.update(newly_sent)
-            break
+                if "temperature" in payload and _is_temperature_rejection(resp.status_code, resp.text[:300]):
+                    self._omit_temperature = True
+                    continue
+                if resp.status_code < 400:
+                    self._uploaded_img_keys.update(newly_sent)
+                break
+        except Exception as exc:
+            perf.perf_event(
+                "llm.request.end", request_id=request_id, transport="http", call="reflect",
+                status="error", attempts=reflect_attempts, images=reflect_stats[0],
+                total_ms=round((time.perf_counter() - t0) * 1000.0, 1), error=type(exc).__name__,
+            )
+            raise
         assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
+            perf.perf_event(
+                "llm.request.end", request_id=request_id, transport="http", call="reflect",
+                status="error", attempts=reflect_attempts, http_status=resp.status_code,
+                images=reflect_stats[0], total_ms=round(elapsed_ms, 1),
+                error=f"http_{resp.status_code}",
+            )
             raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
         data = resp.json()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage
+        details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+        perf.perf_event(
+            "llm.request.end", request_id=request_id, transport="http", call="reflect",
+            status="ok", attempts=reflect_attempts, http_status=resp.status_code,
+            total_ms=round(elapsed_ms, 1), images=reflect_stats[0],
+            prompt_tokens=usage.get("prompt_tokens") if isinstance(usage, dict) else None,
+            cached_tokens=details.get("cached_tokens") if isinstance(details, dict) else None,
+            completion_tokens=usage.get("completion_tokens") if isinstance(usage, dict) else None,
+        )
         choices = data.get("choices") or []
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
@@ -432,6 +627,10 @@ class UnifiedDualModeLLM:
             elapsed_ms=elapsed_ms,
             usage=usage,
         )
+
+    async def reflect_lightweight(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        """Prefix-sharing, no-thinking reflect (same template as fast actions)."""
+        return await self.reflect_low_thinking(messages, lightweight=True)
 
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
         """Warm-up prefill request (max_tokens=1) to populate GPU KV cache after a window rollover.

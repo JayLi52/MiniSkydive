@@ -75,6 +75,7 @@ class LLMConfig:
     reflect_effort_int: int | None = 25
     transport: str = "http"  # "http" (OpenAI-compatible) | "ws" (Strata WS chat, in-band cancel)
     ws_url: str = ""  # WS chat endpoint, e.g. ws://127.0.0.1:18004 (used when transport=ws)
+    deployment: str = "auto"  # explicit model-server location: "local" | "remote" | "auto" (URL heuristic only for auto)
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -194,6 +195,7 @@ class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
+    reflect_lightweight: bool = True  # ordinary OK steps use prefix-sharing no-thinking reflect; errors/loops use full reflect
     fresh_context_per_task: bool = False  # 新任务（上一任务已结束）清空活跃上下文，避免历史 token 堆积；改口保留
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
@@ -301,6 +303,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.transport = v.strip().lower()
     if v := os.environ.get("SKYDIVE_WS_URL"):
         cfg.llm.ws_url = v.strip()
+    if v := os.environ.get("SKYDIVE_LLM_DEPLOYMENT"):
+        cfg.llm.deployment = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):
@@ -358,6 +362,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.device_target = v.strip().lower()
     if v := os.environ.get("SKYDIVE_DISPLAY_TARGET"):
         cfg.agent.display_target = v.strip()
+    if v := os.environ.get("SKYDIVE_REFLECT_LIGHTWEIGHT"):
+        cfg.agent.reflect_lightweight = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):

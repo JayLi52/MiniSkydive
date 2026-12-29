@@ -34,7 +34,8 @@ from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, LLMRequestCancelled, UnifiedDualModeLLM
+from .. import telemetry as perf
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
@@ -92,6 +93,7 @@ class SkyDiveRuntime:
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
+        self.reflector._barge_wait = self._await_barge_resume
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
 
@@ -131,10 +133,33 @@ class SkyDiveRuntime:
         self._live_stream_frames: list[ScreenFrame] = []
         self._live_stream_event = asyncio.Event()
         self._live_speech_event = asyncio.Event()
+        self._barge_paused: bool = False
+        self._barge_resume_ev: asyncio.Event | None = None
+        self._barge_epoch: int = 0
+        self._turn_ctx: dict[str, Any] = {}
 
     @property
     def session_id(self) -> str:
         return self.history.session_id
+
+    def _llm_is_remote(self) -> bool:
+        """Whether the model server is remote: explicit `llm.deployment` wins, URL guess only for 'auto'."""
+        cfg = getattr(self.llm, "cfg", None)
+        dep = str(getattr(cfg, "deployment", "auto") or "auto").strip().lower()
+        if dep in ("local", "private", "localhost", "loopback"):
+            return False
+        if dep in ("remote", "cloud", "public", "wan"):
+            return True
+        llm_url = str(getattr(cfg, "base_url", "") or "")
+        return bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+
+    def _should_prune_old_images(self) -> bool:
+        """Prune old inline screenshots only on remote servers without WS image cache / dedup proxy."""
+        return (
+            self._llm_is_remote()
+            and not getattr(self.llm, "_supports_image_cache", False)
+            and not getattr(self.llm, "_dedup_enabled", False)
+        )
 
     @property
     def is_idle(self) -> bool:
@@ -587,6 +612,77 @@ class SkyDiveRuntime:
         else:
             self._resume_event.set()
 
+    async def barge_in_pause(self, reason: str = "vad_speech_start") -> dict[str, Any]:
+        """VAD speech_start: immediately pause action dispatch AND stop in-flight engine decode.
+
+        On the WS transport this sends an in-band cancel (engine stops at the next window,
+        ~70ms over WAN) without waiting for ASR partial text. If the speech turns out to be
+        noise/filler, `resume_after_false_trigger()` resumes the interrupted reasoning.
+        """
+        task = self._active_task
+        if task is None or task.done():
+            return {"paused": False, "reason": "no_active_task"}
+        ctx = self._turn_ctx or {}
+        if self._barge_paused:
+            perf.perf_event(
+                "barge_in.pause", reason=reason, already=True, state=self._state,
+                target_trace_id=ctx.get("trace_id"), target_turn_id=ctx.get("turn_id"),
+            )
+            return {"paused": True, "already": True}
+        self._barge_paused = True
+        self._barge_resume_ev = asyncio.Event()
+        self.set_soft_pause(True)
+        llm_busy = bool(getattr(self.llm, "_queues", None)) or bool(getattr(self.llm, "_active", None))
+        if llm_busy:
+            self._barge_epoch += 1
+        t0 = time.monotonic()
+        rids: list[str] = []
+        cancel_fn = getattr(self.llm, "cancel_active", None)
+        if cancel_fn is not None:
+            try:
+                rids = list(await cancel_fn(reason) or [])
+            except Exception as exc:  # noqa: BLE001
+                perf.perf_event("barge_in.cancel_error", reason=reason, error=type(exc).__name__)
+        send_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        perf.perf_event(
+            "barge_in.pause",
+            reason=reason,
+            state=self._state,
+            cancelled_requests=len(rids),
+            cancel_send_ms=send_ms,
+            target_trace_id=ctx.get("trace_id"),
+            target_turn_id=ctx.get("turn_id"),
+        )
+        return {"paused": True, "rids": rids, "cancel_send_ms": send_ms}
+
+    def resume_after_false_trigger(self, reason: str = "asr_false_trigger") -> bool:
+        """ASR decided the barge-in was noise/filler: resume the paused reasoning."""
+        if not self._barge_paused:
+            return False
+        self._barge_paused = False
+        self.set_soft_pause(False)
+        ev = self._barge_resume_ev
+        if ev is not None:
+            ev.set()
+        ctx = self._turn_ctx or {}
+        perf.perf_event(
+            "barge_in.resume", reason=reason, state=self._state,
+            target_trace_id=ctx.get("trace_id"), target_turn_id=ctx.get("turn_id"),
+        )
+        return True
+
+    async def _await_barge_resume(self, context: str = "") -> bool:
+        """Wait for the pause decision (called by cancelled LLM consumers before retrying)."""
+        ev = self._barge_resume_ev
+        if ev is None:
+            return False
+        perf.perf_event("barge_in.wait", context=context, state=self._state)
+        await ev.wait()
+        if self._barge_resume_ev is ev:
+            self._barge_resume_ev = None
+        perf.perf_event("barge_in.resumed", context=context)
+        return True
+
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
         self._pending_partial_text = None
@@ -595,6 +691,10 @@ class SkyDiveRuntime:
             task.cancel()
 
     async def stop_current(self, reason: str = "user_stop") -> None:
+        t_stop = time.monotonic()
+        had_task = bool(self._active_task is not None and not self._active_task.done())
+        self._barge_paused = False
+        self._barge_resume_ev = None
         self._cancel_event.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
         self._drop_queued_partial()
@@ -618,6 +718,12 @@ class SkyDiveRuntime:
             )
             self.memory.append_assistant("Understood — stopped and will not resume the cancelled task.", tag="user_cancelled_ack")
         await self._emit("task.stopped", reason=reason)
+        perf.perf_event(
+            "interrupt.stop_current",
+            reason=reason,
+            had_active_task=had_task,
+            stop_ms=round((time.monotonic() - t_stop) * 1000.0, 1),
+        )
 
     async def submit_text(
         self,
@@ -936,6 +1042,23 @@ class SkyDiveRuntime:
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
+        ctx = perf.current_trace()
+        self._turn_ctx = perf.set_trace_ctx(
+            session_id=self.session_id,
+            trace_id=ctx.get("trace_id") or perf.new_trace_id("tr"),
+            turn_id=perf.new_turn_id(),
+        )
+        self._turn_mono = time.monotonic()
+        self._turn_first_action_logged = False
+        self._barge_paused = False
+        self._barge_resume_ev = None
+        perf.perf_event(
+            "turn.start",
+            source=source,
+            early_partial=bool(early_partial),
+            proactive_watch=bool(proactive_watch),
+            goal_chars=len(goal or ""),
+        )
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
         if not instant_clear and not self._server_len_checked:
             self._server_len_checked = True
@@ -1217,6 +1340,7 @@ class SkyDiveRuntime:
                     self._last_visual_seq_seen = latest_attached.seq
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
+                t_asm = time.monotonic()
 
                 def _commit_ephemeral_user() -> None:
                     if self.memory.append_user(
@@ -1241,6 +1365,21 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = self.memory.messages()
+                try:
+                    _mst = self.memory.stats()
+                    perf.perf_event(
+                        "prompt.assembled",
+                        step=step,
+                        assemble_ms=round((time.monotonic() - t_asm) * 1000.0, 2),
+                        messages=len(action_messages),
+                        step_images=(1 if attach_frame is not None else 0) + len(attach_extra_frames),
+                        attached_images=_mst.get("attached_images"),
+                        kept_turns=_mst.get("kept_turns"),
+                        est_tokens=_mst.get("estimated_tokens"),
+                        ephemeral=bool(ephemeral_probe),
+                    )
+                except Exception:
+                    pass
 
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1252,12 +1391,17 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
+                        epoch = self._barge_epoch
                         if not self._resume_event.is_set():
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
                             except TimeoutError:
                                 self._resume_event.set()
                         if self._cancel_event.is_set():
+                            continue
+                        if epoch != self._barge_epoch:
+                            # stale action from a generation that a barge-in cancel interrupted: drop it
+                            perf.perf_event("barge_in.drop_action", step=step, verb=cmd.verb)
                             continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
@@ -1270,6 +1414,14 @@ class SkyDiveRuntime:
                             step_results.append(res)
                             continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                        if not getattr(self, "_turn_first_action_logged", True):
+                            self._turn_first_action_logged = True
+                            perf.perf_event(
+                                "action.first",
+                                step=step,
+                                verb=cmd.verb,
+                                latency_ms=round((time.monotonic() - getattr(self, "_turn_mono", time.monotonic())) * 1000.0, 1),
+                            )
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
@@ -1305,22 +1457,56 @@ class SkyDiveRuntime:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
+                        perf.perf_event(
+                            "action.result",
+                            step=step,
+                            verb=cmd.verb,
+                            ok=bool(res.ok),
+                            elapsed_ms=round(float(res.elapsed_ms or 0.0), 1),
+                            has_error=bool(res.error),
+                        )
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
 
                 worker = asyncio.create_task(executor_worker())
                 try:
+                    barge_interrupted_step = False
                     if step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
-                        async for delta in self.llm.stream_fast_action(action_messages):
-                            if self._cancel_event.is_set():
+                        while True:
+                            try:
+                                async for delta in self.llm.stream_fast_action(action_messages):
+                                    if self._cancel_event.is_set():
+                                        break
+                                    raw_chunks.append(delta)
+                                    for cmd in parser.feed(delta):
+                                        cmd_queue.put_nowait(cmd)
                                 break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set():
+                            except LLMRequestCancelled:
+                                if self._barge_resume_ev is None:
+                                    raise
+                                # VAD barge-in paused the engine: discard the unfinished generation
+                                while True:
+                                    try:
+                                        cmd_queue.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        break
+                                raw_chunks.clear()
+                                parser = LineActionParser()
+                                await self._await_barge_resume(context="fast_stream")
+                                if step_results:
+                                    # actions already executed before the pause: never regenerate them (no duplicates)
+                                    barge_interrupted_step = True
+                                    exec_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
+                                    raw_chunks.append(
+                                        ("\n".join(exec_lines) + "\n# interrupted by barge-in") if exec_lines else "# interrupted by barge-in"
+                                    )
+                                    break
+                                perf.perf_event("barge_in.retry_request", step=step)
+                                continue
+                        if not self._cancel_event.is_set() and not barge_interrupted_step:
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
@@ -1476,6 +1662,7 @@ class SkyDiveRuntime:
                     or fast_escalated
                     or (not had_gui_action)
                     or repeated_same_action
+                    or barge_interrupted_step
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
@@ -1646,7 +1833,28 @@ class SkyDiveRuntime:
 
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
+                    # P0-7/P0-6: ordinary successful steps use prefix-sharing lightweight reflect; any failure,
+                    # loop, forced stop, uncertainty or non-lightweight config keeps the full thinking reflect.
+                    full_reflect = bool(
+                        not self.cfg.agent.reflect_lightweight
+                        or had_error
+                        or loop_note
+                        or fast_escalated
+                        or fast_gave_up_noop
+                        or repeated_same_action
+                        or hit_burst_cap
+                        or empty_stop
+                        or any(
+                            (not r.ok) or bool(r.error) or r.command.verb == "escalate"
+                            for r in burst_action_results
+                        )
+                    )
                     await self._emit("reflection.started", step=step)
+                    t_ref = time.monotonic()
+                    perf.perf_event(
+                        "reflect.start", step=step, images=(1 if post_frame is not None else 0),
+                        reflect_mode="full" if full_reflect else "lightweight",
+                    )
                     report = await self.reflector.evaluate(
                         coord_space=self.cfg.agent.coord_space,
                         goal=goal,
@@ -1659,7 +1867,25 @@ class SkyDiveRuntime:
                         frame_warning=post_action_stale_note,
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
+                        lightweight=not full_reflect,
                     )
+                    try:
+                        _ru = report.usage if isinstance(getattr(report, "usage", None), dict) else {}
+                        _rd = _ru.get("prompt_tokens_details") if isinstance(_ru.get("prompt_tokens_details"), dict) else {}
+                        perf.perf_event(
+                            "reflect.end",
+                            step=step,
+                            reflect_mode="full" if full_reflect else "lightweight",
+                            elapsed_ms=round((time.monotonic() - t_ref) * 1000.0, 1),
+                            model_elapsed_ms=round(float(getattr(report, "elapsed_ms", 0.0) or 0.0), 1),
+                            should_continue=bool(report.decision.should_continue),
+                            task_completed=bool(report.decision.task_completed),
+                            prompt_tokens=_ru.get("prompt_tokens"),
+                            cached_tokens=_rd.get("cached_tokens"),
+                            completion_tokens=_ru.get("completion_tokens"),
+                        )
+                    except Exception:
+                        pass
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()
@@ -1836,11 +2062,8 @@ class SkyDiveRuntime:
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
-                llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
-                is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
                 if (
-                    is_public_wan
-                    and not getattr(self.llm, "_dedup_enabled", False)
+                    self._should_prune_old_images()
                     and not early_partial
                     and not proactive_watch
                     and self.memory.stats()["attached_images"] > 6
@@ -1880,6 +2103,14 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            self._barge_paused = False
+            self._barge_resume_ev = None
+            self._turn_ctx = {}
+            perf.perf_event(
+                "turn.end",
+                elapsed_ms=round((time.monotonic() - getattr(self, "_turn_mono", time.monotonic())) * 1000.0, 1),
+                cancelled=bool(self._cancel_event.is_set()),
+            )
             if acted_any:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"

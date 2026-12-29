@@ -69,7 +69,7 @@ partial_interval_ms = 250
 mode = "ws"  # local | http | ws | auto | mock
 local_profile = "sensevoice-small"
 endpoint = "ws://127.0.0.1:8090"
-model = "qwen3-asr-flash-realtime"
+model = "fun-asr-realtime"
 api_key_env = "SKYDIVE_ASR_TOKEN"
 language = ""
 
@@ -87,7 +87,8 @@ api_key_env = "SKYDIVE_TTS_TOKEN"
 max_steps_per_task = 36
 fresh_context_per_task = false  # 关闭自动清上下文；保持单任务连续，历史堆积由界面手动新建会话清理
 fast_burst_max_steps = 12
-reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
+reflect_mode = "smart"  # "smart": skip slow reflect for pure non-GUI Q&A (say/done ok); GUI/tasks still verified | "always"
+reflect_lightweight = true  # ordinary OK steps: prefix-sharing no-thinking reflect (KV reuse); errors/loops keep full thinking reflect
 coord_space = "pixel"
 display_target = "auto"  # "auto" (follow active cursor/window screen) | monitor ID ("1", "2", ...)
 dry_run = false
@@ -102,7 +103,7 @@ watch_post_action_cooldown_s = 0.8
 active_stream_min_interval_s = 0.12
 active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
-watch_max_edge = 1280
+watch_max_edge = 1024  # P0-5 visual budget eval: 1280->1024 cuts ~34% image tokens (prompt 1069->709) and ~2x cold TTFT; text legibility preserved down to 640 in eval
 jpeg_quality = 60
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true

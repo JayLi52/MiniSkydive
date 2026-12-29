@@ -46,6 +46,7 @@ from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
+from .perf_dashboard import PERF_HTML, build_perf_summary
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
 
@@ -782,11 +783,24 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             await sess.interrupt_tts("api_tts_stop")
         return JSONResponse({"ok": True})
 
+    async def perf_page(_req: Request) -> HTMLResponse:
+        return HTMLResponse(PERF_HTML)
+
+    async def perf_summary(req: Request) -> JSONResponse:
+        try:
+            limit = int(req.query_params.get("limit") or 100)
+        except ValueError:
+            limit = 100
+        data = await asyncio.to_thread(lambda: build_perf_summary(limit=limit))
+        return JSONResponse(data)
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
             Route("/phone", console_page, methods=["GET"]),
+            Route("/perf", perf_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
+            Route("/v1/perf/summary", perf_summary, methods=["GET"]),
             Route("/v1/shutdown", shutdown_server, methods=["POST"]),
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),

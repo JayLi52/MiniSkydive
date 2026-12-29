@@ -358,6 +358,7 @@ class ASREvent:
     text: str
     is_final: bool = True
     elapsed_ms: float = 0.0
+    error: str | None = None
 
 
 @runtime_checkable
@@ -537,6 +538,144 @@ async def _ws_connect(url: str, headers: dict[str, str]):
     return await websockets.connect(url, additional_headers=headers or None, open_timeout=10.0)
 
 
+class WebSocketLiveASRStream:
+    """One persistent bridge WebSocket per utterance (true duplex streaming).
+
+    `push()` accepts PCM chunks as they arrive (non-blocking), `finish()` sends eof
+    after all audio, `events()` yields partial/final ASREvents from the same cloud
+    session. `error` holds the failure reason if the stream died before a final.
+    """
+
+    def __init__(self, cfg: ASRConfig, rate: int, *, connect: Callable[[str, dict[str, str]], Any] = _ws_connect):
+        self.cfg = cfg
+        self.rate = rate
+        self._connect = connect
+        self._audio_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._events: asyncio.Queue[ASREvent | None] = asyncio.Queue()
+        self._task: asyncio.Task[Any] | None = None
+        self._ws: Any = None
+        self._closed = False
+        self._finished = False
+        self._started = False
+        self._saw_final = False
+        self._t0 = 0.0
+        self.error: str | None = None
+
+    def _ws_url(self) -> str:
+        url = self.cfg.endpoint
+        if url.startswith("http://"):
+            url = "ws://" + url[len("http://") :]
+        elif url.startswith("https://"):
+            url = "wss://" + url[len("https://") :]
+        qs = urlencode({"model": self.cfg.model, "sample_rate": self.rate, "language": self.cfg.language})
+        return f"{url}{'&' if '?' in url else '?'}{qs}"
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._t0 = time.perf_counter()
+        self._task = asyncio.create_task(self._run())
+
+    def push(self, pcm: bytes) -> None:
+        if pcm and not self._closed and not self._finished:
+            self._audio_q.put_nowait(pcm)
+
+    def finish(self) -> None:
+        if not self._finished:
+            self._finished = True
+            self._audio_q.put_nowait(None)
+
+    def abort(self) -> None:
+        self._closed = True
+        if self.error is None and not self._saw_final:
+            self.error = "aborted"
+        try:
+            self._audio_q.put_nowait(None)
+        except Exception:
+            pass
+        task = self._task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def events(self) -> AsyncIterator[ASREvent]:
+        while True:
+            ev = await self._events.get()
+            if ev is None:
+                return
+            yield ev
+
+    async def _run(self) -> None:
+        ws = None
+        try:
+            headers = {"Authorization": f"Bearer {k}"} if (k := self.cfg.api_key()) else {}
+            ws = await self._connect(self._ws_url(), headers)
+            self._ws = ws
+
+            async def sender() -> None:
+                while True:
+                    chunk = await self._audio_q.get()
+                    if chunk is None:
+                        await ws.send(json.dumps({"type": "eof"}))
+                        return
+                    await ws.send(chunk)
+
+            send_task = asyncio.create_task(sender())
+            try:
+                async for raw in ws:
+                    if isinstance(raw, bytes):
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("error"):
+                        self.error = str(msg.get("error"))[:200]
+                        break
+                    text = clean_asr_transcript(
+                        str(msg.get("final") or msg.get("text") or msg.get("transcript") or msg.get("partial") or "")
+                    )
+                    if not text:
+                        continue
+                    is_final = bool(msg.get("is_final") or msg.get("final") or msg.get("type") == "final")
+                    elapsed_ms = (time.perf_counter() - self._t0) * 1000.0
+                    if is_final:
+                        self._saw_final = True
+                    await self._events.put(ASREvent(text=text, is_final=is_final, elapsed_ms=elapsed_ms))
+                    if is_final:
+                        break
+            finally:
+                send_task.cancel()
+                try:
+                    await send_task
+                except BaseException:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if self.error is None:
+                self.error = f"{type(exc).__name__}: {exc}"[:200]
+        finally:
+            self._closed = True
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            await self._events.put(None)
+
+    async def aclose(self) -> None:
+        self.abort()
+        task = self._task
+        if task is not None and task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(task, timeout=2.0)
+            except Exception:
+                pass
+
+
 class WebSocketStreamingASR:
     def __init__(self, cfg: ASRConfig, *, connect: Callable[[str, dict[str, str]], Any] = _ws_connect):
         self.cfg = cfg
@@ -675,6 +814,14 @@ class DynamicASR:
 
     async def transcribe(self, pcm: bytes, rate: int) -> ASREvent:
         return await self._active_backend().transcribe(pcm, rate)
+
+    def open_live_stream(self, rate: int) -> WebSocketLiveASRStream | None:
+        """Return a persistent per-utterance duplex stream for ws mode, else None (legacy path)."""
+        if self._effective_mode() != "ws":
+            return None
+        stream = WebSocketLiveASRStream(self.cfg, rate)
+        stream.start()
+        return stream
 
     async def aclose(self) -> None:
         if self._http is not None:

@@ -8,9 +8,16 @@ CONFIG="${SKYDIVE_CONFIG:-release}"
 ARCH="${SKYDIVE_ARCH:-$(uname -m)}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
+  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds.
+  # If missing, create/import/trust it once (scripts/setup_dev_signing.sh) unless SKYDIVE_AUTO_DEV_SIGNING=0.
   if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
     SIGN_ID="Skydive-Agent Dev"
+  elif [ "${SKYDIVE_AUTO_DEV_SIGNING:-1}" != "0" ] && [ -x "$ROOT/scripts/setup_dev_signing.sh" ]; then
+    echo "==> No stable code-signing identity; setting up 'Skydive-Agent Dev' (one-time, keeps TCC grants across rebuilds)"
+    "$ROOT/scripts/setup_dev_signing.sh" || true
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+      SIGN_ID="Skydive-Agent Dev"
+    fi
   fi
 fi
 OUT="${SKYDIVE_BUNDLE_OUT:-build}"
